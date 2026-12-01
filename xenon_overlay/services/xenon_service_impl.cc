@@ -739,6 +739,9 @@ void XenonServiceImpl::InitializeElectronIpc(
   }
 
   auto container = std::make_unique<ipc::XenonIpcMainContainer>();
+  if (config && config->enable_main_inspector && !utility_bootstrap_) {
+    container->EnableMainInspector();
+  }
   if (utility_bootstrap_) {
     ipc::XenonIpcMainContainer::UtilityRuntimeOptions options;
     options.argv = utility_bootstrap_->argv;
@@ -1080,6 +1083,18 @@ bool XenonServiceImpl::IsElectronIpcReady(
     const std::string& container_id) const {
   return ipc_main_ready_containers_.contains(
       NormalizeIpcContainerId(container_id));
+}
+
+void XenonServiceImpl::AttachElectronMainInspector(
+    const std::string& container_id,
+    mojo::PendingReceiver<mojom::XenonMainInspectorSession> session,
+    mojo::PendingRemote<mojom::XenonMainInspectorClient> client) {
+  const auto container =
+      ipc_main_containers_.find(NormalizeIpcContainerId(container_id));
+  if (container != ipc_main_containers_.end()) {
+    container->second->AttachMainInspector(std::move(session),
+                                            std::move(client));
+  }
 }
 
 void XenonServiceImpl::MarkElectronIpcReady(const std::string& container_id) {

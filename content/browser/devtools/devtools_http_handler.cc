@@ -544,15 +544,22 @@ std::string DevToolsHttpHandler::GetFrontendURLInternal(
     const std::string& host) {
   std::string frontend_url;
   const std::string git_revision = CHROMIUM_GIT_REVISION;
+  const std::string type = agent_host->GetType();
   if (git_revision == kMissingGitRevision &&
       delegate_->HasBundledFrontendResources()) {
-    frontend_url = "/devtools/inspector.html";
+    frontend_url = type == "node" ? "/devtools/js_app.html"
+                                  : "/devtools/inspector.html";
   } else {
-    std::string type = agent_host->GetType();
     bool is_worker = type == DevToolsAgentHost::kTypeServiceWorker ||
                      type == DevToolsAgentHost::kTypeSharedWorker;
+    const char* frontend = "inspector";
+    if (is_worker) {
+      frontend = "worker_app";
+    } else if (type == "node") {
+      frontend = "js_app";
+    }
     frontend_url = base::StringPrintf(kRemoteUrlPattern, git_revision.c_str(),
-                                      is_worker ? "worker_app" : "inspector");
+                                      frontend);
   }
   return base::StringPrintf("%s?ws=%s%s%s", frontend_url.c_str(), host.c_str(),
                             kPageUrlPrefix, id.c_str());

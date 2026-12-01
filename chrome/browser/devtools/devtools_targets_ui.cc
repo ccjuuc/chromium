@@ -25,6 +25,11 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/devtools_agent_host_observer.h"
+#include "xenon_overlay/buildflags/buildflags.h"
+
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+#include "xenon_overlay/chrome/browser/ipc/xenon_electron_devtools_target.h"
+#endif
 
 using content::BrowserThread;
 using content::DevToolsAgentHost;
@@ -75,6 +80,8 @@ class LocalTargetsUIHandler : public DevToolsTargetsUIHandler,
 
   // DevToolsTargetsUIHandler overrides.
   void ForceUpdate() override;
+  scoped_refptr<DevToolsAgentHost> GetTarget(
+      const std::string& target_id) override;
 
 private:
  // content::DevToolsAgentHostObserver overrides.
@@ -143,20 +150,55 @@ void LocalTargetsUIHandler::UpdateTargets() {
     if (!AllowDevToolsFor(host.get()))
       continue;
 
-    targets_[host->GetId()] = host;
+    // The owner of a local Node target controls its lifetime.
+    if (host->GetType() != "node") {
+      targets_[host->GetId()] = host;
+    }
+    auto target = Serialize(host.get());
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+    if (host->GetId().starts_with(xenon::ipc::kElectronMainDevToolsIdPrefix)) {
+      target.Set("isElectronMain", true);
+    }
+#endif
     hosts.push_back({host->GetId(), host->GetParentId(),
-                     base::Value(Serialize(host.get()))});
+                     base::Value(std::move(target))});
   }
 
   SendSerializedTargets(
       base::Value(SerializeHostDescriptions(std::move(hosts), kGuestList)));
 }
 
+scoped_refptr<DevToolsAgentHost> LocalTargetsUIHandler::GetTarget(
+    const std::string& target_id) {
+  auto host = DevToolsTargetsUIHandler::GetTarget(target_id);
+  if (host) {
+    return host;
+  }
+  host = DevToolsAgentHost::GetForId(target_id);
+  if (host && host->GetType() == "node" && AllowDevToolsFor(host.get())) {
+    return host;
+  }
+  return nullptr;
+}
+
 bool LocalTargetsUIHandler::AllowDevToolsFor(DevToolsAgentHost* host) {
-  return local_presentation_manager_->IsLocalPresentation(
-             host->GetWebContents()) ||
-         (Profile::FromBrowserContext(host->GetBrowserContext()) == profile_ &&
-          DevToolsWindow::AllowDevToolsFor(profile_, host->GetWebContents()));
+  auto* contents = host->GetWebContents();
+  if (local_presentation_manager_->IsLocalPresentation(contents)) {
+    return true;
+  }
+  auto* target_profile = Profile::FromBrowserContext(host->GetBrowserContext());
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+  if (contents && target_profile && target_profile != profile_) {
+    const auto* electron =
+        xenon::ipc::ElectronDevToolsTarget::FromWebContents(contents);
+    if (electron && electron->host_context() == profile_.get()) {
+      return DevToolsWindow::AllowDevToolsFor(profile_, contents) &&
+             DevToolsWindow::AllowDevToolsFor(target_profile, contents);
+    }
+  }
+#endif
+  return target_profile == profile_ &&
+         DevToolsWindow::AllowDevToolsFor(profile_, contents);
 }
 
 // AdbTargetsUIHandler --------------------------------------------------------

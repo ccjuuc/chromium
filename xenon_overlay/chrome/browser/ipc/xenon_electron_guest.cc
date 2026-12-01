@@ -89,6 +89,10 @@ std::unique_ptr<content::WebContents> XenonElectronGuest::CreateStandalone(
       contents.get(), container_id, std::move(preferences)));
   contents->SetDelegate(guest.get());
   contents->SetUserData(kGuestKey, std::move(guest));
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+  XenonManager::GetInstance()->RegisterElectronDevToolsTarget(contents.get(),
+                                                            container_id);
+#endif
   // Recompute after attaching the identity, before creating the first document
   // and its network factory.
   contents->OnWebPreferencesChanged();

@@ -179,7 +179,7 @@ function populateLocalTargets(data) {
   data.sort((a, b) => a.name.localeCompare(b.name));
 
   for (let i = 0; i < data.length; i++) {
-    if (data[i].type === 'page') {
+    if (data[i].type === 'page' || data[i].isElectronMain === true) {
       addToPagesList(data[i]);
     } else if (data[i].type === 'background_page') {
       addToExtensionsList(data[i]);

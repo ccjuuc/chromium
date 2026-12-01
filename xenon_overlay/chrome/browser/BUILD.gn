@@ -776,6 +776,17 @@ test("xenon_remote_unittests") {
   ]
 }
 
+source_set("electron_devtools_target") {
+  sources = [
+    "ipc/xenon_electron_devtools_target.cc",
+    "ipc/xenon_electron_devtools_target.h",
+  ]
+  public_deps = [
+    "//base",
+    "//content/public/browser",
+  ]
+}
+
 source_set("browser") {
   defines = []
   sources = [
@@ -921,6 +932,7 @@ source_set("browser") {
     ":electron_app_config",
     ":electron_cookie_encryption",
     ":electron_document_registration",
+    ":electron_devtools_target",
     ":electron_permissions",
     ":electron_power_and_storage",
     ":electron_sandbox_policy",

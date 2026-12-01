@@ -12,11 +12,15 @@
 #include "base/hash/sha1.h"
 #include "base/logging.h"
 #include "base/path_service.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/thread_pool.h"
+#include "base/time/time.h"
+#include "base/uuid.h"
 #include "build/buildflag.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
@@ -27,12 +31,17 @@
 #include "components/os_crypt/async/browser/os_crypt_async.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/devtools_agent_host.h"
+#include "content/public/browser/devtools_external_agent_proxy.h"
+#include "content/public/browser/devtools_external_agent_proxy_delegate.h"
 #include "content/public/browser/device_service.h"
 #include "content/public/browser/service_process_host.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/url_constants.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
+#include "mojo/public/cpp/bindings/receiver.h"
+#include "mojo/public/cpp/bindings/remote.h"
 #include "net/base/filename_util.h"
 #include "services/device/public/mojom/wake_lock_provider.mojom.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
@@ -47,6 +56,7 @@
 #include "xenon_overlay/chrome/browser/ipc/xenon_electron_app_storage.h"
 #include "xenon_overlay/chrome/browser/ipc/xenon_electron_app_storage_profile.h"
 #include "xenon_overlay/chrome/browser/ipc/xenon_electron_desktop_capturer.h"
+#include "xenon_overlay/chrome/browser/ipc/xenon_electron_devtools_target.h"
 #include "xenon_overlay/chrome/browser/ipc/xenon_electron_guest.h"
 #include "xenon_overlay/chrome/browser/ipc/xenon_electron_jump_list.h"
 #include "xenon_overlay/chrome/browser/ipc/xenon_electron_login_items.h"
@@ -82,6 +92,145 @@
 #endif
 
 namespace xenon {
+
+namespace ipc {
+
+class ElectronMainDevToolsTarget {
+ public:
+  using AttachCallback = base::RepeatingCallback<void(
+      mojo::PendingReceiver<::xenon::mojom::XenonMainInspectorSession>,
+      mojo::PendingRemote<::xenon::mojom::XenonMainInspectorClient>)>;
+
+  ElectronMainDevToolsTarget(
+      base::WeakPtr<content::BrowserContext> browser_context,
+      const std::string& app_name,
+      const base::FilePath& entry,
+      AttachCallback attach);
+  ~ElectronMainDevToolsTarget();
+
+ private:
+  class Delegate;
+  scoped_refptr<content::DevToolsAgentHost> host_;
+  raw_ptr<Delegate> delegate_;
+};
+
+namespace {
+
+class ElectronMainDevToolsSession final
+    : public ::xenon::mojom::XenonMainInspectorClient {
+ public:
+  ElectronMainDevToolsSession(
+      content::DevToolsExternalAgentProxy* proxy,
+      const ElectronMainDevToolsTarget::AttachCallback& attach)
+      : proxy_(proxy) {
+    attach.Run(session_.BindNewPipeAndPassReceiver(),
+               receiver_.BindNewPipeAndPassRemote());
+    session_.set_disconnect_handler(base::BindOnce(
+        &ElectronMainDevToolsSession::OnDisconnected, base::Unretained(this)));
+  }
+
+  void Send(base::span<const uint8_t> message) {
+    session_->DispatchProtocolMessage(std::string(base::as_string_view(message)));
+  }
+
+  void DispatchProtocolMessage(const std::string& message) override {
+    proxy_->DispatchOnClientHost(base::as_byte_span(message));
+  }
+
+ private:
+  void OnDisconnected() { proxy_->ConnectionClosed(); }
+
+  const raw_ptr<content::DevToolsExternalAgentProxy> proxy_;
+  mojo::Remote<::xenon::mojom::XenonMainInspectorSession> session_;
+  mojo::Receiver<::xenon::mojom::XenonMainInspectorClient> receiver_{this};
+};
+
+}  // namespace
+
+class ElectronMainDevToolsTarget::Delegate final
+    : public content::DevToolsExternalAgentProxyDelegate {
+ public:
+  Delegate(base::WeakPtr<content::BrowserContext> browser_context,
+           const std::string& app_name,
+           const base::FilePath& entry,
+           AttachCallback attach)
+      : browser_context_(std::move(browser_context)),
+        title_(base::StrCat({"Electron Main: ", app_name})),
+        url_(net::FilePathToFileURL(entry)),
+        attach_(std::move(attach)) {}
+
+  void Deactivate() {
+    browser_context_.reset();
+    attach_.Reset();
+  }
+
+  content::BrowserContext* GetBrowserContext() override {
+    return browser_context_.get();
+  }
+
+  void Attach(content::DevToolsExternalAgentProxy* proxy) override {
+    if (attach_) {
+      sessions_.emplace(
+          proxy, std::make_unique<ElectronMainDevToolsSession>(proxy, attach_));
+    }
+  }
+
+  void Detach(content::DevToolsExternalAgentProxy* proxy) override {
+    sessions_.erase(proxy);
+  }
+
+  void SendMessageToBackend(content::DevToolsExternalAgentProxy* proxy,
+                            base::span<const uint8_t> message) override {
+    auto session = sessions_.find(proxy);
+    if (session != sessions_.end()) {
+      session->second->Send(message);
+    }
+  }
+
+  std::string GetType() override { return "node"; }
+  std::string GetTitle() override { return title_; }
+  std::string GetDescription() override { return "Electron Main sources"; }
+  GURL GetURL() override { return url_; }
+  GURL GetFaviconURL() override { return GURL(); }
+  std::string GetFrontendURL() override {
+    return "devtools://devtools/bundled/js_app.html";
+  }
+  bool Activate() override { return false; }
+  void Reload() override {}
+  bool Close() override { return false; }
+  base::TimeTicks GetLastActivityTime() override { return launch_time_; }
+
+ private:
+  base::WeakPtr<content::BrowserContext> browser_context_;
+  const std::string title_;
+  const GURL url_;
+  const base::TimeTicks launch_time_ = base::TimeTicks::Now();
+  AttachCallback attach_;
+  std::map<content::DevToolsExternalAgentProxy*,
+           std::unique_ptr<ElectronMainDevToolsSession>>
+      sessions_;
+};
+
+ElectronMainDevToolsTarget::ElectronMainDevToolsTarget(
+    base::WeakPtr<content::BrowserContext> browser_context,
+    const std::string& app_name,
+    const base::FilePath& entry,
+    AttachCallback attach) {
+  auto delegate = std::make_unique<Delegate>(
+      std::move(browser_context), app_name, entry, std::move(attach));
+  delegate_ = delegate.get();
+  host_ = content::DevToolsAgentHost::Forward(
+      base::StrCat({kElectronMainDevToolsIdPrefix,
+                    base::Uuid::GenerateRandomV4().AsLowercaseString()}),
+      std::move(delegate));
+}
+
+ElectronMainDevToolsTarget::~ElectronMainDevToolsTarget() {
+  delegate_->Deactivate();
+  host_->ForceDetachAllSessions();
+}
+
+}  // namespace ipc
 
 namespace {
 
@@ -574,15 +723,54 @@ XenonManager::EnsureContainerServiceStarted(const std::string& container_id,
     result->remote->InitializeElectronIpc(
         config->second.Clone(),
         base::BindOnce(
-            [](std::string id, bool success, const std::string& error) {
+            [](base::WeakPtr<XenonManager> manager, std::string id,
+               uint64_t generation, bool inspect, std::string app_name,
+               std::string entry, bool success, const std::string& error) {
               if (!success) {
                 LOG(ERROR) << "Failed to initialize Electron container '" << id
                            << "': " << error;
                 return;
               }
               LOG(INFO) << "Electron container service initialized: " << id;
+
+              if (!inspect || !manager ||
+                  !manager->IsElectronIpcGenerationCurrent(id, generation)) {
+                return;
+              }
+              ContainerServiceConnection* connection =
+                  manager->FindContainerService(id);
+              if (!connection || !connection->host_profile ||
+                  connection->host_profile->ShutdownStarted()) {
+                return;
+              }
+              connection->main_devtools_target =
+                  std::make_unique<ipc::ElectronMainDevToolsTarget>(
+                      connection->host_profile->GetWeakPtr(),
+                      app_name.empty() ? id : app_name,
+                      base::FilePath::FromUTF8Unsafe(entry),
+                      base::BindRepeating(
+                          [](base::WeakPtr<XenonManager> manager,
+                             const std::string& id, uint64_t generation,
+                             mojo::PendingReceiver<
+                                 ::xenon::mojom::XenonMainInspectorSession> session,
+                             mojo::PendingRemote<
+                                 ::xenon::mojom::XenonMainInspectorClient> client) {
+                            if (!manager ||
+                                !manager->IsElectronIpcGenerationCurrent(
+                                    id, generation)) {
+                              return;
+                            }
+                            manager->FindContainerService(id)
+                                ->remote->AttachElectronMainInspector(
+                                    id, std::move(session), std::move(client));
+                          },
+                          manager, id, generation));
             },
-            normalized_id));
+            weak_factory_.GetWeakPtr(), normalized_id, generation,
+            config->second->enable_main_inspector, config->second->app_name,
+            config->second->main_script_path.empty()
+                ? config->second->app_path
+                : config->second->main_script_path));
   }
   auto launch_after_storage = base::BindOnce(
       [](base::WeakPtr<XenonManager> manager, std::string id,
@@ -799,6 +987,7 @@ bool XenonManager::PrepareElectronIpcRegistration(
   }
   config->app_user_data_directory = user_data->AsUTF8Unsafe();
   const auto* launch = base::CommandLine::ForCurrentProcess();
+  config->enable_main_inspector = !config->launch_path.empty();
   if (container_id == "default" &&
       launch->HasSwitch(ipc::switches::kElectronApp)) {
     config->app_argv = ipc::BuildElectronAppLaunchArgv(
@@ -1027,6 +1216,23 @@ XenonManager::GetElectronIpcRendererConfigForOrigin(
   return GetElectronIpcRendererConfigForContainer(
       GetElectronIpcContainerForOrigin(origin));
 }
+
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+void XenonManager::RegisterElectronDevToolsTarget(
+    content::WebContents* contents,
+    const std::string& container_id) {
+  const std::string id = container_id.empty() ? "default" : container_id;
+  const auto config = last_ipc_configs_.find(id);
+  const auto* connection = FindContainerService(id);
+  const std::string& app_name =
+      config != last_ipc_configs_.end() && config->second &&
+              !config->second->app_name.empty()
+          ? config->second->app_name
+          : id;
+  ipc::ElectronDevToolsTarget::CreateForWebContents(
+      contents, app_name, connection ? connection->host_profile.get() : nullptr);
+}
+#endif
 
 ipc::mojom::IpcRendererConfigPtr
 XenonManager::GetElectronIpcRendererConfigForContainer(
@@ -1525,6 +1731,7 @@ void XenonManager::CloseContainerService(const std::string& container_id) {
   auto connection = std::move(it->second);
   container_services_.erase(it);
   closing_container_ids_.insert(container_id);
+  connection->main_devtools_target.reset();
   const std::string owner =
       SingleInstanceOwner(container_id, connection->generation);
   // Revoke routing before any cleanup that can reenter through native window

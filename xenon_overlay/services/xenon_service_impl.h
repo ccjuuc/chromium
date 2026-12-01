@@ -110,6 +110,10 @@ class XenonServiceImpl : public mojom::XenonMainService,
                                 base::Value arguments) override;
   void InitializeElectronIpc(ipc::mojom::IpcMainConfigPtr config,
                              InitializeElectronIpcCallback callback) override;
+  void AttachElectronMainInspector(
+      const std::string& container_id,
+      mojo::PendingReceiver<mojom::XenonMainInspectorSession> session,
+      mojo::PendingRemote<mojom::XenonMainInspectorClient> client) override;
   void RegisterElectronIpcRenderer(
       const std::string& container_id,
       const std::string& endpoint_id,

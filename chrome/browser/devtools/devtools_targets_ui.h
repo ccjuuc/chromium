@@ -38,7 +38,7 @@ class DevToolsTargetsUIHandler {
       Callback callback,
       Profile* profile);
 
-  scoped_refptr<content::DevToolsAgentHost> GetTarget(
+  virtual scoped_refptr<content::DevToolsAgentHost> GetTarget(
       const std::string& target_id);
 
   virtual void Open(const std::string& browser_id, const std::string& url);

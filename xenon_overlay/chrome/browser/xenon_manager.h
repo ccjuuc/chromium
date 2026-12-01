@@ -51,6 +51,7 @@ class WebContents;
 namespace xenon {
 
 namespace ipc {
+class ElectronMainDevToolsTarget;
 class PreparedElectronAppConfig;
 class ElectronPowerSaveBlocker;
 class ElectronSafeStorage;
@@ -184,6 +185,10 @@ class XenonManager : public ProfileObserver {
   ipc::mojom::IpcRendererConfigPtr GetElectronIpcRendererConfigForContainer(
       const std::string& container_id,
       const std::string& document_url = std::string()) const;
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+  void RegisterElectronDevToolsTarget(content::WebContents* contents,
+                                      const std::string& container_id);
+#endif
   bool RegisterElectronIpcRenderer(
       const std::string& container_id,
       const std::string& endpoint_id,
@@ -423,6 +428,7 @@ class XenonManager : public ProfileObserver {
     ContainerServiceConnection();
     ~ContainerServiceConnection();
     ServiceRemote remote;
+    std::unique_ptr<ipc::ElectronMainDevToolsTarget> main_devtools_target;
     uint64_t generation = 0;
     // The original launching Profile owns the container's lifetime even after
     // Session requests move to an independent application storage Profile.

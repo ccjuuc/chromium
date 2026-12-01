@@ -30,6 +30,7 @@ class ForwardingAgentHost : public DevToolsAgentHostImpl {
   void DetachSession(DevToolsSession* session) override;
 
   // DevToolsAgentHost implementation.
+  BrowserContext* GetBrowserContext() override;
   std::string GetType() override;
   std::string GetTitle() override;
   GURL GetURL() override;
@@ -42,6 +43,7 @@ class ForwardingAgentHost : public DevToolsAgentHostImpl {
   std::string GetDescription() override;
 
   std::unique_ptr<DevToolsExternalAgentProxyDelegate> delegate_;
+  const bool locally_hosted_;
 };
 
 }  // namespace content

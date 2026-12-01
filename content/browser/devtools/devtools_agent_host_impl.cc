@@ -196,6 +196,12 @@ DevToolsAgentHost::List DevToolsAgentHost::GetOrCreateAll() {
 
   MojomDevToolsAgentHost::GetAll(&result);
 
+  for (const auto& [id, host] : GetDevtoolsInstances()) {
+    if (host->GetBrowserContext() && host->GetType() == "node") {
+      result.emplace_back(host);
+    }
+  }
+
 #if DCHECK_IS_ON()
   for (auto it : result) {
     DevToolsAgentHostImpl* host = static_cast<DevToolsAgentHostImpl*>(it.get());

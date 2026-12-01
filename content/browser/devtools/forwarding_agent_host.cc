@@ -9,22 +9,35 @@
 
 namespace content {
 
+BrowserContext* DevToolsExternalAgentProxyDelegate::GetBrowserContext() {
+  return nullptr;
+}
+
 ForwardingAgentHost::ForwardingAgentHost(
     const std::string& id,
     std::unique_ptr<DevToolsExternalAgentProxyDelegate> delegate)
-      : DevToolsAgentHostImpl(id),
-        delegate_(std::move(delegate)) {
+    : DevToolsAgentHostImpl(id),
+      delegate_(std::move(delegate)),
+      locally_hosted_(delegate_->GetBrowserContext() != nullptr) {
   NotifyCreated();
 }
 
 ForwardingAgentHost::~ForwardingAgentHost() = default;
 
 bool ForwardingAgentHost::AttachSession(DevToolsSession* session) {
+  if (locally_hosted_ &&
+      (!GetBrowserContext() || session->GetRootSession() != session)) {
+    return false;
+  }
   session->TurnIntoExternalProxy(delegate_.get());
   return true;
 }
 
 void ForwardingAgentHost::DetachSession(DevToolsSession* session) {}
+
+BrowserContext* ForwardingAgentHost::GetBrowserContext() {
+  return delegate_->GetBrowserContext();
+}
 
 std::string ForwardingAgentHost::GetType() {
   return delegate_->GetType();

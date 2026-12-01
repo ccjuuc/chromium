@@ -8,15 +8,21 @@
 #include <string>
 
 #include "base/containers/span.h"
+#include "content/common/content_export.h"
 
 namespace content {
 
+class BrowserContext;
 class DevToolsExternalAgentProxy;
 
 // Describes the interface for sending messages to an external DevTools agent.
 class DevToolsExternalAgentProxyDelegate {
  public:
   virtual ~DevToolsExternalAgentProxyDelegate() {}
+
+  // Locally hosted agents may opt into target discovery by identifying their
+  // owning BrowserContext.
+  CONTENT_EXPORT virtual BrowserContext* GetBrowserContext();
 
   // Informs the agent that a client has attached.
   virtual void Attach(DevToolsExternalAgentProxy* proxy) = 0;

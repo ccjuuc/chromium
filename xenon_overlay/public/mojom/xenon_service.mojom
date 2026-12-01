@@ -126,6 +126,15 @@ struct NodeInvokeCallResult {
   string error_msg;
 };
 
+// A Browser-owned DevTools session for the application's main V8 isolate.
+interface XenonMainInspectorSession {
+  DispatchProtocolMessage(string message);
+};
+
+interface XenonMainInspectorClient {
+  DispatchProtocolMessage(string message);
+};
+
 [ServiceSandbox=sandbox.mojom.Sandbox.kNoSandbox]
 interface XenonMainService {
   // Initialize the service with a URLLoaderFactory to enable network requests.
@@ -195,6 +204,11 @@ interface XenonMainService {
   // Utility process because the Browser process forbids executable JIT pages.
   InitializeElectronIpc(xenon.ipc.mojom.IpcMainConfig config)
       => (bool success, string error_msg);
+
+  AttachElectronMainInspector(
+      string container_id,
+      pending_receiver<XenonMainInspectorSession> session,
+      pending_remote<XenonMainInspectorClient> client);
 
   RegisterElectronIpcRenderer(
       string container_id,

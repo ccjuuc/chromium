@@ -1,0 +1,7 @@
+{
+  "name": "xenon-electron-debug-smoke",
+  "productName": "Xenon Debug Smoke",
+  "version": "1.0.0",
+  "main": "main.cjs",
+  "private": true
+}

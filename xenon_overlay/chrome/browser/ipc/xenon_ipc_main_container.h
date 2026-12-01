@@ -37,6 +37,7 @@
 #include "xenon_overlay/chrome/browser/napi/native_runtime_retirement.h"
 #include "xenon_overlay/common/ipc/xenon_crash_reporter_annotations.h"
 #include "xenon_overlay/public/mojom/xenon_ipc.mojom.h"
+#include "xenon_overlay/public/mojom/xenon_service.mojom-forward.h"
 #include "xenon_overlay/public/mojom/xenon_utility_process.mojom.h"
 
 struct uv_loop_s;
@@ -199,6 +200,10 @@ class XenonIpcMainContainer : public xenon::NativeRuntimeShutdown {
   bool Initialize();
   bool Initialize(EmbeddedMainModule main_module);
   bool Initialize(AppMainModule main_module);
+  void EnableMainInspector();
+  void AttachMainInspector(
+      mojo::PendingReceiver<xenon::mojom::XenonMainInspectorSession> session,
+      mojo::PendingRemote<xenon::mojom::XenonMainInspectorClient> client);
   void SetHostPaths(base::FilePath user_data, base::FilePath crash_dumps);
   void SetNativeAddonHooks(NativeAddonHooks hooks);
   void SetWindowHooks(WindowHooks hooks);
@@ -537,6 +542,9 @@ class XenonIpcMainContainer : public xenon::NativeRuntimeShutdown {
   xenon::ipc::mojom::IpcResultPtr ErrorResult(const std::string& error) const;
 
   std::unique_ptr<gin::IsolateHolder> isolate_holder_;
+  class MainInspector;
+  std::unique_ptr<MainInspector> main_inspector_;
+  bool main_inspector_enabled_ = false;
   scoped_refptr<AsyncContextHooks> async_context_hooks_;
   std::optional<WorkerOptions> worker_options_;
   std::unique_ptr<WorkerMessage> worker_data_;

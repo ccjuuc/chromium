@@ -1107,6 +1107,10 @@ bool XenonElectronWindowHost::CreateHostedWindow(
   contents_params.site_instance = ipc::CreateElectronSessionSiteInstance(
       context, container_id, partition, GURL("about:blank"));
   auto contents = content::WebContents::Create(contents_params);
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+  XenonManager::GetInstance()->RegisterElectronDevToolsTarget(contents.get(),
+                                                            container_id);
+#endif
   XenonWebDialog::ShowWithOptions(context, GURL("about:blank"), options,
                                   &entry.widget, parent_view,
                                   base::OnceClosure(), std::move(contents));

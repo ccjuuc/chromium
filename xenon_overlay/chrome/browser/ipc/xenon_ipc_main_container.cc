@@ -21,6 +21,7 @@
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/containers/fixed_flat_map.h"
+#include "base/containers/fixed_flat_set.h"
 #include "base/containers/span.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
@@ -29,6 +30,7 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
+#include "base/memory/raw_ref.h"
 #include "base/memory/ref_counted.h"
 #include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
@@ -73,6 +75,7 @@
 #include "v8/include/v8-external.h"
 #include "v8/include/v8-function.h"
 #include "v8/include/v8-initialization.h"
+#include "v8/include/v8-inspector.h"
 #include "v8/include/v8-json.h"
 #include "v8/include/v8-locker.h"
 #include "v8/include/v8-message.h"
@@ -104,6 +107,7 @@
 #include "xenon_overlay/common/ipc/xenon_runtime_platform.h"
 #include "xenon_overlay/common/ipc/xenon_v8_statistics.h"
 #include "xenon_overlay/common/ipc/xenon_x509_certificate.h"
+#include "xenon_overlay/public/mojom/xenon_service.mojom.h"
 #include "xenon_overlay/public/xenon_ipc_switches.h"
 #include "xenon_overlay/resources/grit/xenon_resources.h"
 #include "xenon_overlay/third_party/libuv/include/uv.h"
@@ -930,6 +934,178 @@ struct XenonIpcMainContainer::RendererEndpoint {
   mojo::Remote<xenon::ipc::mojom::IpcRenderer> remote;
 };
 
+// The inspector runs on the isolate sequence. This target exposes Sources
+// without entering a nested message loop during application JavaScript.
+class XenonIpcMainContainer::MainInspector final
+    : public v8_inspector::V8InspectorClient {
+ public:
+  explicit MainInspector(XenonIpcMainContainer& owner)
+      : owner_(owner),
+        inspector_(v8_inspector::V8Inspector::create(owner.isolate_, this)) {
+    constexpr std::string_view kContextName = "Electron Main";
+    inspector_->contextCreated(v8_inspector::V8ContextInfo(
+        owner.context_.Get(owner.isolate_), kContextGroup,
+        v8_inspector::StringView(
+            reinterpret_cast<const uint8_t*>(kContextName.data()),
+            kContextName.size())));
+  }
+
+  ~MainInspector() override {
+    auto scope = EnterContext();
+    sessions_.clear();
+    commonjs_scripts_.clear();
+    inspector_->contextDestroyed(scope.context());
+    inspector_.reset();
+  }
+
+  void Attach(
+      mojo::PendingReceiver<xenon::mojom::XenonMainInspectorSession> receiver,
+      mojo::PendingRemote<xenon::mojom::XenonMainInspectorClient> client) {
+    auto scope = EnterContext();
+    const size_t id = next_session_id_++;
+    sessions_.emplace(id,
+                      std::make_unique<Session>(*this, id, std::move(receiver),
+                                                std::move(client)));
+  }
+
+  void RememberCommonJsScript(const std::string& path,
+                              v8::Local<v8::Script> script) {
+    // A CommonJS wrapper may otherwise be collected when its app code exits
+    // before a front end attaches.
+    commonjs_scripts_.try_emplace(path, owner_->isolate_,
+                                  script->GetUnboundScript());
+  }
+
+  v8::Local<v8::Context> ensureDefaultContextInGroup(
+      int context_group_id) override {
+    return context_group_id == kContextGroup
+               ? owner_->context_.Get(owner_->isolate_)
+               : v8::Local<v8::Context>();
+  }
+
+  double currentTimeMS() override {
+    return base::Time::Now().InMillisecondsFSinceUnixEpoch();
+  }
+
+ private:
+  static constexpr int kContextGroup = 1;
+
+  class Session final : public xenon::mojom::XenonMainInspectorSession,
+                        public v8_inspector::V8Inspector::Channel {
+   public:
+    Session(MainInspector& owner,
+            size_t id,
+            mojo::PendingReceiver<xenon::mojom::XenonMainInspectorSession>
+                receiver,
+            mojo::PendingRemote<xenon::mojom::XenonMainInspectorClient> client)
+        : owner_(owner),
+          receiver_(this, std::move(receiver)),
+          client_(std::move(client)),
+          session_(owner.inspector_->connectShared(
+              kContextGroup, this, {}, v8_inspector::V8Inspector::kUntrusted,
+              v8_inspector::V8Inspector::kNotWaitingForDebugger)) {
+      receiver_.set_disconnect_handler(base::BindOnce(
+          &MainInspector::Detach, base::Unretained(&owner), id));
+      client_.set_disconnect_handler(base::BindOnce(
+          &MainInspector::Detach, base::Unretained(&owner), id));
+    }
+
+    ~Session() override = default;
+
+    void DispatchProtocolMessage(const std::string& message) override {
+      static constexpr auto kMethods =
+          base::MakeFixedFlatSet<std::string_view>({
+              "Debugger.disable",
+              "Debugger.enable",
+              "Debugger.getPossibleBreakpoints",
+              "Debugger.getScriptSource",
+              "Debugger.searchInContent",
+              "Runtime.disable",
+              "Runtime.enable",
+              "Runtime.runIfWaitingForDebugger",
+          });
+      const auto command =
+          base::JSONReader::ReadDict(message, base::JSON_PARSE_RFC);
+      if (!command) {
+        return;
+      }
+      auto id = command->FindInt("id");
+      const auto* method = command->FindString("method");
+      if (!id || !method) {
+        return;
+      }
+      if (!kMethods.contains(*method)) {
+        base::DictValue error;
+        error.Set("code", -32601);
+        error.Set("message", "Command unavailable for Electron Main Sources");
+        base::DictValue response;
+        response.Set("id", *id);
+        response.Set("error", std::move(error));
+        if (auto json = base::WriteJson(response)) {
+          client_->DispatchProtocolMessage(*json);
+        }
+        return;
+      }
+      // Pass a single canonical method to V8 after validating the request.
+      auto json = base::WriteJson(*command);
+      if (!json) {
+        return;
+      }
+      auto scope = owner_->EnterContext();
+      session_->dispatchProtocolMessage(v8_inspector::StringView(
+          reinterpret_cast<const uint8_t*>(json->data()), json->size()));
+      if (*method == "Debugger.enable") {
+        session_->setSkipAllPauses(true);
+      }
+    }
+
+    void sendResponse(
+        int id, std::unique_ptr<v8_inspector::StringBuffer> message) override {
+      Send(message->string());
+    }
+
+    void sendNotification(
+        std::unique_ptr<v8_inspector::StringBuffer> message) override {
+      Send(message->string());
+    }
+
+    void flushProtocolNotifications() override {}
+
+   private:
+    void Send(v8_inspector::StringView message) {
+      if (message.is8Bit()) {
+        client_->DispatchProtocolMessage(std::string(
+            reinterpret_cast<const char*>(message.characters8()),
+            message.length()));
+      } else {
+        client_->DispatchProtocolMessage(base::UTF16ToUTF8(std::u16string_view(
+            reinterpret_cast<const char16_t*>(message.characters16()),
+            message.length())));
+      }
+    }
+
+    const raw_ref<MainInspector> owner_;
+    mojo::Receiver<xenon::mojom::XenonMainInspectorSession> receiver_;
+    mojo::Remote<xenon::mojom::XenonMainInspectorClient> client_;
+    std::shared_ptr<v8_inspector::V8InspectorSession> session_;
+  };
+
+  void Detach(size_t id) {
+    auto scope = EnterContext();
+    sessions_.erase(id);
+  }
+
+  ScopedV8Context EnterContext() const {
+    return ScopedV8Context(owner_->isolate_, owner_->context_);
+  }
+
+  const raw_ref<XenonIpcMainContainer> owner_;
+  std::unique_ptr<v8_inspector::V8Inspector> inspector_;
+  std::map<size_t, std::unique_ptr<Session>> sessions_;
+  std::map<std::string, v8::Global<v8::UnboundScript>> commonjs_scripts_;
+  size_t next_session_id_ = 0;
+};
+
 XenonIpcMainContainer::XenonIpcMainContainer() = default;
 
 XenonIpcMainContainer::~XenonIpcMainContainer() {
@@ -949,6 +1125,21 @@ bool XenonIpcMainContainer::Initialize(EmbeddedMainModule main_module) {
 
 bool XenonIpcMainContainer::Initialize(AppMainModule main_module) {
   return InitializeInternal(std::nullopt, std::move(main_module));
+}
+
+void XenonIpcMainContainer::EnableMainInspector() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DCHECK(!isolate_);
+  main_inspector_enabled_ = true;
+}
+
+void XenonIpcMainContainer::AttachMainInspector(
+    mojo::PendingReceiver<xenon::mojom::XenonMainInspectorSession> session,
+    mojo::PendingRemote<xenon::mojom::XenonMainInspectorClient> client) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (initialized_ && main_inspector_ && session.is_valid() && client.is_valid()) {
+    main_inspector_->Attach(std::move(session), std::move(client));
+  }
 }
 
 void XenonIpcMainContainer::SetNativeAddonHooks(NativeAddonHooks hooks) {
@@ -1268,6 +1459,9 @@ bool XenonIpcMainContainer::InitializeInternal(
     v8::Local<v8::Context> context = v8::Context::New(isolate_);
     context_.Reset(isolate_, context);
     v8::Context::Scope context_scope(context);
+    if (main_inspector_enabled_) {
+      main_inspector_ = std::make_unique<MainInspector>(*this);
+    }
 
     v8::Local<v8::Object> global = context->Global();
     global
@@ -1651,6 +1845,7 @@ void XenonIpcMainContainer::BeginNativeShutdown() {
     return;
   }
   shutting_down_ = true;
+  main_inspector_.reset();
 #if BUILDFLAG(ENABLE_XENON_NODE_UV_COMPAT)
   native_event_loop_timer_.Stop();
 #endif
@@ -3000,6 +3195,10 @@ v8::MaybeLocal<v8::Value> XenonIpcMainContainer::LoadCommonJsSource(
       try_catch.ReThrow();
     }
     return {};
+  }
+
+  if (main_inspector_) {
+    main_inspector_->RememberCommonJsScript(cache_key, script);
   }
 
   v8::Local<v8::Object> exports = v8::Object::New(isolate_);

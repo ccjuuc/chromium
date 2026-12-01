@@ -6,6 +6,7 @@ import("//content/browser/devtools/features.gni")
 import("//extensions/buildflags/buildflags.gni")
 import("//printing/buildflags/buildflags.gni")
 import("//third_party/blink/public/public_features.gni")
+import("//xenon_overlay/buildflags/features.gni")
 
 if (enable_devtools_frontend) {
   import("//chrome/common/features.gni")
@@ -402,6 +403,10 @@ static_library("devtools") {
     sources += [ "devtools_dock_tile.cc" ]
   }
   if (!is_android) {
+    deps += [ "//xenon_overlay/buildflags" ]
+    if (enable_xenon_service) {
+      deps += [ "//xenon_overlay/chrome/browser:electron_devtools_target" ]
+    }
     deps += [
       "//chrome/app:command_ids",
       "//chrome/browser/badging",

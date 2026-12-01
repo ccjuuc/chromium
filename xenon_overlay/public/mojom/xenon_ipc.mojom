@@ -112,6 +112,8 @@ struct IpcMainConfig {
   // are not prefixes. Empty by default; callers must verify the actual parent.
   array<string> parent_window_pairing_urls;
   array<IpcArchivePublicKey> archive_public_keys;
+  // Set by the Browser for an explicitly requested main Sources target.
+  bool enable_main_inspector = false;
 };
 
 // Document-specific Electron metadata. A renderer process can host documents

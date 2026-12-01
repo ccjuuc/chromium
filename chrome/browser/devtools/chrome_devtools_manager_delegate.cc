@@ -65,6 +65,11 @@
 #include "ui/base/resource/resource_bundle.h"
 #include "ui/gfx/switches.h"
 #include "ui/views/controls/webview/webview.h"
+#include "xenon_overlay/buildflags/buildflags.h"
+
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+#include "xenon_overlay/chrome/browser/ipc/xenon_electron_devtools_target.h"
+#endif
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_switches.h"
@@ -345,6 +350,15 @@ std::optional<bool> ChromeDevToolsManagerDelegate::ShouldReportAsTabTarget(
 
 std::string ChromeDevToolsManagerDelegate::GetTargetTitle(
     content::WebContents* web_contents) {
+#if BUILDFLAG(ENABLE_XENON_SERVICE)
+  if (const auto* electron =
+          xenon::ipc::ElectronDevToolsTarget::FromWebContents(web_contents)) {
+    const std::string title = base::UTF16ToUTF8(web_contents->GetTitle());
+    const std::string label =
+        base::StrCat({"Electron Renderer: ", electron->app_name()});
+    return title.empty() ? label : base::StrCat({label, " - ", title});
+  }
+#endif
   if (auto iwa_name_version = GetIsolatedWebAppNameAndVersion(web_contents)) {
     return *iwa_name_version;
   }
