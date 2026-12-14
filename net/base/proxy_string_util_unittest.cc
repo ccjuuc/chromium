@@ -19,6 +19,65 @@
 namespace net {
 namespace {
 
+TEST(ProxySpecificationUtilTest, AnyTlsUriPreservesOpaquePassword) {
+  constexpr std::string_view uri =
+      "anytls://%3A%40%2F%2B%00%FF@192.0.2.1:443"
+      "?sni=Proxy%2EExample&insecure=1#fixture";
+  const auto server = ProxyUriToProxyServer(uri, ProxyServer::SCHEME_HTTP);
+  ASSERT_TRUE(server.is_anytls());
+  EXPECT_EQ(server.GetPort(), 443);
+  EXPECT_EQ(server.credential(), std::string(":@/+\0\xff", 6));
+  EXPECT_EQ(server.leaf_uri_fragment(), "fixture");
+
+  const auto options = ParseAnyTlsProxyOptions(server.leaf_uri_query());
+  ASSERT_TRUE(options);
+  EXPECT_EQ(options->server_name, "proxy.example");
+  EXPECT_TRUE(options->skip_certificate_verification);
+  EXPECT_EQ(ProxyUriToProxyServer(ProxyServerToProxyUri(server),
+                                 ProxyServer::SCHEME_HTTP),
+            server);
+  EXPECT_EQ(ProxyChain(server).ToDebugString(), "[anytls://192.0.2.1:443]");
+}
+
+TEST(ProxySpecificationUtilTest, AnyTlsUriRejectsInvalidCredentialsAndOptions) {
+  for (std::string_view uri : {
+           "anytls://proxy.example",
+           "anytls://@proxy.example",
+           "anytls://pass@@proxy.example",
+           "anytls://bad%xy@proxy.example",
+           "anytls://pass@proxy.example:0",
+           "anytls://pass@proxy.example?security=none",
+           "anytls://pass@proxy.example?insecure=2",
+           "anytls://pass@proxy.example?insecure=0&insecure=1",
+           "anytls://pass@proxy.example?sni=proxy.example%3A443",
+           "anytls://pass@proxy.example?sni=192.0.2.1",
+       }) {
+    EXPECT_FALSE(
+        ProxyUriToProxyServer(uri, ProxyServer::SCHEME_HTTP).is_valid())
+        << uri;
+  }
+  const auto verified =
+      ProxyUriToProxyServer("anytls://pass@proxy.example",
+                            ProxyServer::SCHEME_HTTP);
+  ASSERT_TRUE(verified.is_valid());
+  EXPECT_EQ(verified.GetPort(), 443);
+  ASSERT_TRUE(ParseAnyTlsProxyOptions(verified.leaf_uri_query()));
+  EXPECT_FALSE(ParseAnyTlsProxyOptions(verified.leaf_uri_query())
+                   ->skip_certificate_verification);
+}
+
+TEST(ProxySpecificationUtilTest, LeafProxyChainDebugStringOmitsUserinfo) {
+  for (auto scheme : {ProxyServer::SCHEME_VLESS, ProxyServer::SCHEME_VMESS,
+                      ProxyServer::SCHEME_TROJAN, ProxyServer::SCHEME_ANYTLS}) {
+    const ProxyServer server(scheme, HostPortPair("proxy.example", 443),
+                             "secret", "sni=example.test", "private-label");
+    const std::string logged = ProxyChain(server).ToDebugString();
+    EXPECT_EQ(logged.find("secret"), std::string::npos);
+    EXPECT_EQ(logged.find("private-label"), std::string::npos);
+    EXPECT_NE(logged.find("proxy.example:443"), std::string::npos);
+  }
+}
+
 // Test the creation of ProxyServer using ProxyUriToProxyServer, which parses
 // inputs of the form [<scheme>"://"]<host>[":"<port>]. Verify that each part
 // was labelled correctly, and the accessors all give the right data.

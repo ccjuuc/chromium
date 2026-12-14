@@ -22,10 +22,13 @@
 #include "build/buildflag.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
+#include "net/base/proxy_string_util.h"
 #include "net/net_buildflags.h"
 #include "net/socket/chromium_leaf_vless_handshake.h"
+#include "net/socket/leaf_anytls_session.h"
 #include "net/socket/next_proto.h"
 #include "net/socket/socket_tag.h"
+#include "net/ssl/ssl_info.h"
 
 namespace net {
 
@@ -135,6 +138,29 @@ int LeafClientSocket::Connect(CompletionOnceCallback callback) {
 #endif
 
   net_log_.BeginEvent(NetLogEventType::LEAF_PROXY_CONNECT);
+
+  if (protocol_ == LeafOutboundProtocol::kAnyTls) {
+    const auto options = ParseAnyTlsProxyOptions(leaf_uri_query_);
+    SSLInfo tls_info;
+    if (!options || !transport_socket_->GetSSLInfo(&tls_info) ||
+        !tls_info.is_valid() ||
+        (!options->skip_certificate_verification &&
+         IsCertStatusError(tls_info.cert_status))) {
+      return FinishAnyTlsConnect(ERR_PROXY_CONNECTION_FAILED);
+    }
+    anytls_session_ =
+        std::make_unique<LeafAnyTlsSession>(*transport_socket_,
+                                            traffic_annotation_);
+    const int result = anytls_session_->Connect(
+        leaf_credential_, destination_,
+        base::BindOnce(&LeafClientSocket::OnAnyTlsConnectComplete,
+                       weak_factory_.GetWeakPtr()));
+    if (result == ERR_IO_PENDING) {
+      user_connect_callback_ = std::move(callback);
+      return result;
+    }
+    return FinishAnyTlsConnect(result);
+  }
 
   if (protocol_ != LeafOutboundProtocol::kVless &&
       protocol_ != LeafOutboundProtocol::kVmess &&
@@ -509,12 +535,25 @@ int LeafClientSocket::DoHandshakeLoop(int result) {
   return rv;
 }
 
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+void LeafClientSocket::OnAnyTlsConnectComplete(int result) {
+  std::move(user_connect_callback_).Run(FinishAnyTlsConnect(result));
+}
+
+int LeafClientSocket::FinishAnyTlsConnect(int result) {
+  completed_handshake_ = result == OK;
+  net_log_.EndEventWithNetErrorCode(NetLogEventType::LEAF_PROXY_CONNECT, result);
+  return result;
+}
+#endif
+
 void LeafClientSocket::Disconnect() {
   completed_handshake_ = false;
   ws_framing_ = false;
   use_vision_ = false;
   vless_uuid_.fill(0);
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+  anytls_session_.reset();
   vision_parser_.reset();
   vision_rx_queue_.clear();
   vision_pending_user_buf_ = nullptr;
@@ -554,11 +593,21 @@ void LeafClientSocket::Disconnect() {
 }
 
 bool LeafClientSocket::IsConnected() const {
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+  if (anytls_session_ && !anytls_session_->IsOpen()) {
+    return false;
+  }
+#endif
   return completed_handshake_ && transport_socket_ &&
          transport_socket_->IsConnected();
 }
 
 bool LeafClientSocket::IsConnectedAndIdle() const {
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+  if (anytls_session_ && !anytls_session_->IsIdle()) {
+    return false;
+  }
+#endif
   return completed_handshake_ && transport_socket_ &&
          transport_socket_->IsConnectedAndIdle();
 }
@@ -1153,6 +1202,11 @@ int LeafClientSocket::Read(IOBuffer* buf,
   }
   DCHECK(pending_read_callback_.is_null());
   DCHECK(!callback.is_null());
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+  if (anytls_session_) {
+    return anytls_session_->Read(buf, buf_len, std::move(callback));
+  }
+#endif
   if (!ws_framing_) {
     return ReadWithoutFraming(buf, buf_len, std::move(callback));
   }
@@ -1180,7 +1234,7 @@ int LeafClientSocket::ReadIfReady(IOBuffer* buf,
   if (use_vision_) {
     return ERR_READ_IF_READY_NOT_IMPLEMENTED;
   }
-  if (vmess_engine_) {
+  if (vmess_engine_ || anytls_session_) {
     return ERR_READ_IF_READY_NOT_IMPLEMENTED;
   }
 #endif
@@ -1201,7 +1255,7 @@ int LeafClientSocket::CancelReadIfReady() {
   if (use_vision_) {
     return ERR_READ_IF_READY_NOT_IMPLEMENTED;
   }
-  if (vmess_engine_) {
+  if (vmess_engine_ || anytls_session_) {
     return ERR_READ_IF_READY_NOT_IMPLEMENTED;
   }
 #endif
@@ -1217,6 +1271,10 @@ int LeafClientSocket::Write(IOBuffer* buf,
   }
   DCHECK(!callback.is_null());
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+  if (anytls_session_) {
+    return anytls_session_->Write(buf, buf_len, std::move(callback),
+                                  traffic_annotation);
+  }
   if (vmess_engine_) {
     if (buf_len <= 0) {
       return ERR_INVALID_ARGUMENT;

@@ -7,11 +7,12 @@
 
 namespace net {
 
-// Matches net::ProxyServer schemes SCHEME_VLESS / SCHEME_VMESS / SCHEME_TROJAN.
+// Proxy protocols handled by LeafConnectJob.
 enum class LeafOutboundProtocol {
   kVless,
   kVmess,
   kTrojan,
+  kAnyTls,
 };
 
 }  // namespace net

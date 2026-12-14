@@ -41,6 +41,8 @@
 #include "xenon_overlay/chrome/browser/ui/webui/xenon_remote_ui_controller.h"
 #include "xenon_overlay/chrome/browser/ui/webui/xenon_thunder_2025_controller.h"
 #include "xenon_overlay/chrome/browser/ui/webui/xenon_ui_controller.h"
+#include "net/net_buildflags.h"
+#include "xenon_overlay/chrome/browser/ui/webui/xenon_proxy_ui_controller.h"
 #include "xenon_overlay/chrome/browser/ui/webui/xenon_update_ui_controller.h"
 #include "xenon_overlay/chrome/browser/ui/webui/xenon_webui_controller.h"
 #include "xenon_overlay/chrome/browser/ui/xenon_electron_window_host.h"
@@ -338,6 +340,12 @@ void XenonBrowserMainExtraParts::PostProfileInit(Profile* profile,
   content::WebUIConfigMap::GetInstance().AddWebUIConfig(
       std::make_unique<xenon::XenonUpdateConfig>());
   LOG(INFO) << "XenonBrowserMainExtraParts: Registered XenonUpdateConfig";
+
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && \
+    BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
+  content::WebUIConfigMap::GetInstance().AddWebUIConfig(
+      std::make_unique<xenon::XenonProxyConfig>());
+#endif
 
 #if BUILDFLAG(ENABLE_XENON_AI)
   content::WebUIConfigMap::GetInstance().AddWebUIConfig(

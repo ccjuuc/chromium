@@ -423,6 +423,7 @@ int SSLConnectJob::DoSSLConnect() {
 
   SSLConfig ssl_config = params_->ssl_config();
   ssl_config.ignore_certificate_errors =
+      ssl_config.ignore_certificate_errors ||
       *common_connect_job_params()->ignore_certificate_errors;
   ssl_config.network_anonymization_key = params_->network_anonymization_key();
 

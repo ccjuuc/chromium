@@ -2727,6 +2727,10 @@ Called by update_net_trust_anchors.py.-->
   <int value="16" label="SCHEME_SOCKS5"/>
   <int value="32" label="SCHEME_HTTPS"/>
   <int value="64" label="SCHEME_QUIC"/>
+  <int value="128" label="SCHEME_VLESS"/>
+  <int value="256" label="SCHEME_VMESS"/>
+  <int value="512" label="SCHEME_TROJAN"/>
+  <int value="1024" label="SCHEME_ANYTLS"/>
 </enum>
 
 <enum name="QuicAddressMismatch">

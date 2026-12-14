@@ -71,8 +71,7 @@ void ApplyChromiumLeafBrowserPrefOverrides(
       proxy_config::prefs::kChromiumLeafProxyHostPatterns);
   if (!patterns.empty()) {
     pc.proxy_rules().bypass_rules.ParseFromString(patterns);
-    // Inverted bypass: only matching hosts use the fixed proxy (e.g. test
-    // *.baidu.com through VMess); all other hosts go direct.
+    // Only hosts explicitly selected by the user use the fixed proxy.
     pc.proxy_rules().reverse_bypass = true;
   }
 
@@ -462,8 +461,7 @@ void ProxyConfigServiceImpl::UpdateProxyConfig(
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
   VLOG(1) << "[LEAF_PROXY_DEBUG] ProxyConfigServiceImpl::UpdateProxyConfig "
              << "incoming_pref_state=" << static_cast<int>(config_state)
-             << " availability=" << static_cast<int>(availability)
-             << " effective_json=" << new_config.value().ToValue().DebugString();
+             << " availability=" << static_cast<int>(availability);
 #endif
   if (availability != CONFIG_PENDING) {
     for (net::ProxyConfigService::Observer& observer : observers_) {
@@ -516,9 +514,7 @@ PrefProxyConfigTrackerImpl::PrefProxyConfigTrackerImpl(
       ReadPrefConfig(pref_service_, &pref_config_, policy_service_);
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
   VLOG(1) << "[LEAF_PROXY_DEBUG] PrefProxyConfigTrackerImpl startup "
-               << "pref_config_state=" << static_cast<int>(pref_config_state_)
-               << " initial_effective_json="
-               << pref_config_.value().ToValue().DebugString();
+               << "pref_config_state=" << static_cast<int>(pref_config_state_);
 #endif
   active_config_state_ = pref_config_state_;
   active_config_ = pref_config_;
@@ -758,17 +754,15 @@ ProxyPrefs::ConfigState PrefProxyConfigTrackerImpl::ReadPrefConfig(
   const base::DictValue& dict =
       pref_service->GetDict(proxy_config::prefs::kProxy);
   ProxyConfigDictionary proxy_dict(dict.Clone());
-#if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
-  VLOG(1) << "[LEAF_PROXY_DEBUG] ReadPrefConfig raw prefs::kProxy dict="
-             << dict.DebugString();
-#endif
 
   ProxyPrefs::ConfigState state = ProxyPrefs::CONFIG_OTHER_PRECEDE;
   if (!PrefConfigToNetConfig(proxy_dict, config)) {
     state = ProxyPrefs::CONFIG_UNSET;
   } else {
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
-    ApplyChromiumLeafBrowserPrefOverrides(pref_service, config);
+    if (pref->IsUserModifiable()) {
+      ApplyChromiumLeafBrowserPrefOverrides(pref_service, config);
+    }
 #endif
     if (pref->IsUserModifiable() && !pref->HasUserSetting()) {
       state = ProxyPrefs::CONFIG_FALLBACK;
@@ -792,8 +786,7 @@ ProxyPrefs::ConfigState PrefProxyConfigTrackerImpl::ReadPrefConfig(
 
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
   VLOG(1) << "[LEAF_PROXY_DEBUG] ReadPrefConfig result state="
-             << static_cast<int>(state) << " net_config_json="
-             << config->value().ToValue().DebugString();
+             << static_cast<int>(state);
 #endif
 
   return state;

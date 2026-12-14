@@ -18,11 +18,14 @@
 #include "net/base/privacy_mode.h"
 #include "net/base/proxy_chain.h"
 #include "net/base/proxy_server.h"
+#include "net/base/proxy_string_util.h"
 #include "net/base/schemeful_site.h"
 #include "net/dns/public/secure_dns_policy.h"
 #include "net/gm/gm_tls_policy.h"
 #include "net/http/http_proxy_connect_job.h"
+#include "net/net_buildflags.h"
 #include "net/socket/connect_job_factory.h"
+#include "net/socket/leaf_connect_job.h"
 #include "net/socket/next_proto.h"
 #include "net/socket/socks_connect_job.h"
 #include "net/socket/ssl_connect_job.h"
@@ -1051,6 +1054,48 @@ TEST_P(ConnectJobParamsFactoryTest, HttpsEndpointViaMixedProxyChain) {
       /*proxy_chain_index=*/1,
       /*tunnel=*/true, NetworkAnonymizationKey(), secure_dns_policy());
 }
+
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+TEST_P(ConnectJobParamsFactoryTest, AnyTlsUsesTlsWithProxyOnlyOptions) {
+  const url::SchemeHostPort endpoint(url::kHttpsScheme, "origin.test", 443);
+  const auto verified = ProxyUriToProxyChain(
+      "anytls://pass@192.0.2.1?sni=proxy%2Eexample", ProxyServer::SCHEME_HTTP);
+  const auto insecure = ProxyUriToProxyChain(
+      "anytls://pass@192.0.2.1?sni=proxy%2Eexample&insecure=1",
+      ProxyServer::SCHEME_HTTP);
+  ASSERT_TRUE(verified.IsValid());
+  ASSERT_TRUE(insecure.IsValid());
+  EXPECT_NE(verified, insecure);
+  for (const auto& chain : {verified, insecure}) {
+    ConnectJobParams params = ConstructConnectJobParams(
+        endpoint, chain, TRAFFIC_ANNOTATION_FOR_TESTS, {}, alpn_mode(),
+        /*force_tunnel=*/false, privacy_mode(), OnHostResolutionCallback(),
+        kEndpointNak, secure_dns_policy(), disable_cert_network_fetches(),
+        &common_connect_job_params_, kProxyDnsNak,
+        handles::kInvalidNetworkHandle);
+    auto origin_tls = ExpectSSLSocketParams(params);
+    ASSERT_TRUE(origin_tls);
+    EXPECT_FALSE(origin_tls->ssl_config().ignore_certificate_errors);
+    auto leaf = origin_tls->GetLeafProxyConnectionParams();
+    ASSERT_TRUE(leaf);
+    EXPECT_EQ(LeafOutboundProtocol::kAnyTls, leaf->protocol());
+    EXPECT_EQ(HostPortPair("origin.test", 443), leaf->destination());
+
+    ASSERT_TRUE(leaf->nested_proxy_connect_params().is_ssl());
+    auto proxy_tls = leaf->nested_proxy_connect_params().ssl();
+    ASSERT_TRUE(proxy_tls);
+    EXPECT_EQ(HostPortPair("proxy.example", 443), proxy_tls->host_and_port());
+    EXPECT_EQ(chain == insecure,
+              proxy_tls->ssl_config().ignore_certificate_errors);
+    EXPECT_EQ(chain, proxy_tls->ssl_config().proxy_chain);
+    EXPECT_TRUE(proxy_tls->ssl_config().alpn_protos.empty());
+    auto transport = proxy_tls->GetDirectConnectionParams();
+    ASSERT_TRUE(transport);
+    EXPECT_EQ(HostPortPair("192.0.2.1", 443),
+              std::get<HostPortPair>(transport->destination()));
+  }
+}
+#endif
 
 TEST_P(ConnectJobParamsFactoryTest, GmRuleReachesDestinationOnly) {
   if (alpn_mode() == ConnectJobFactory::AlpnMode::kDisabled) {

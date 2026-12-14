@@ -45,6 +45,7 @@ class NET_EXPORT ProxyServer {
     SCHEME_VLESS = 1 << 7,
     SCHEME_VMESS = 1 << 8,
     SCHEME_TROJAN = 1 << 9,
+    SCHEME_ANYTLS = 1 << 10,
   };
 
   // Constructs an invalid ProxyServer.
@@ -119,9 +120,10 @@ class NET_EXPORT ProxyServer {
   bool is_vless() const { return scheme_ == SCHEME_VLESS; }
   bool is_vmess() const { return scheme_ == SCHEME_VMESS; }
   bool is_trojan() const { return scheme_ == SCHEME_TROJAN; }
+  bool is_anytls() const { return scheme_ == SCHEME_ANYTLS; }
   // True for proxy types implemented by LeafConnectJob / LeafClientSocket.
   bool is_leaf_outbound() const {
-    return is_vless() || is_vmess() || is_trojan();
+    return is_vless() || is_vmess() || is_trojan() || is_anytls();
   }
 
   // Returns true if this ProxyServer is a QUIC proxy.

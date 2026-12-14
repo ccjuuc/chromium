@@ -6,9 +6,11 @@
 #define NET_BASE_PROXY_STRING_UTIL_H_
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
+#include "base/containers/span.h"
 #include "build/buildflag.h"
 #include "net/base/net_export.h"
 #include "net/base/proxy_chain.h"
@@ -70,6 +72,7 @@ NET_EXPORT std::string ProxyServerToPacResultElement(
 // "direct"
 // "https"
 // "quic"
+// "anytls" (requires percent-encoded password userinfo)
 //
 // Both <scheme> and <port> are optional. If <scheme> is omitted, it will be
 // assumed as |default_scheme|. If <port> is omitted, it will be assumed as
@@ -141,11 +144,22 @@ NET_EXPORT std::string_view LeafUriQueryLookup(std::string_view leaf_uri_query,
 NET_EXPORT bool LeafOutboundQueryUsesTransportTls(
     std::string_view leaf_uri_query);
 
+struct AnyTlsProxyOptions {
+  std::string server_name;
+  bool skip_certificate_verification = false;
+};
+
+// AnyTLS always uses TLS. These options select the TLS peer name and whether
+// the proxy's certificate must be verified.
+NET_EXPORT std::optional<AnyTlsProxyOptions> ParseAnyTlsProxyOptions(
+    std::string_view query);
+
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
-// Built-in default proxy URIs (seed prefs / toolbar reset). Index 0 is the
+// Built-in default proxy URIs (seed prefs / WebUI reset). Index 0 is the
 // default fixed_servers and kChromiumLeafDefaultProxyUri value.
 NET_EXPORT extern const char* const kChromiumLeafDefaultProxyUris[];
 NET_EXPORT extern const size_t kChromiumLeafDefaultProxyUriCount;
+NET_EXPORT base::span<const char* const> ChromiumLeafDefaultProxyUris();
 NET_EXPORT extern const char* const kChromiumLeafDefaultProxyUri;
 // Comma-separated host patterns for default prefs: with |reverse_bypass| true,
 // only matching hosts use the fixed proxy; empty = no hosts use VLESS until

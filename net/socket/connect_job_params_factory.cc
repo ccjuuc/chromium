@@ -168,6 +168,8 @@ LeafOutboundProtocol LeafOutboundProtocolForProxyScheme(
       return LeafOutboundProtocol::kVmess;
     case ProxyServer::SCHEME_TROJAN:
       return LeafOutboundProtocol::kTrojan;
+    case ProxyServer::SCHEME_ANYTLS:
+      return LeafOutboundProtocol::kAnyTls;
     default:
       NOTREACHED();
   }
@@ -268,7 +270,26 @@ ConnectJobParams CreateProxyParams(
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
   // VMess/VLESS "security=tls" / WSS: TLS must run on the bytes to the proxy
   // before the WebSocket upgrade inside LeafClientSocket.
-  if (proxy_server.is_leaf_outbound() &&
+  if (proxy_server.is_anytls()) {
+    const auto options = ParseAnyTlsProxyOptions(proxy_server.leaf_uri_query());
+    HostPortPair peer = proxy_server.host_port_pair();
+    SSLConfig ssl_config;
+    ssl_config.disable_cert_verification_network_fetches = true;
+    ssl_config.proxy_chain = proxy_chain;
+    ssl_config.proxy_chain_index = proxy_chain_index;
+    ssl_config.session_usage = SessionUsage::kProxy;
+    // The full ProxyChain (including AnyTLS options) keys both socket pools
+    // and TLS sessions. The origin's separate SSLConfig keeps its own policy.
+    if (options) {
+      if (!options->server_name.empty()) {
+        peer.set_host(options->server_name);
+      }
+      ssl_config.ignore_certificate_errors =
+          options->skip_certificate_verification;
+    }
+    params = MakeSSLSocketParams(std::move(params), peer, ssl_config,
+                                 network_anonymization_key);
+  } else if (proxy_server.is_leaf_outbound() &&
       LeafOutboundQueryUsesTransportTls(proxy_server.leaf_uri_query())) {
     SSLConfig leaf_proxy_tls_config;
     leaf_proxy_tls_config.disable_cert_verification_network_fetches = true;
@@ -344,7 +365,6 @@ ConnectJobParams CreateProxyParams(
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
     VLOG(1) << "[LEAF_PROXY_DEBUG] CreateProxyParams Leaf outbound "
             << "dest=" << ToHostPortPair(endpoint).ToString()
-            << " proxy=" << ProxyServerToProxyUri(proxy_server)
             << " protocol=" << static_cast<int>(proxy_server.scheme())
             << " chain=" << proxy_chain.ToDebugString();
 #endif

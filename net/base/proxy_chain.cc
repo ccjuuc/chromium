@@ -82,6 +82,14 @@ std::optional<ProxyChain> ProxyChain::InitFromPickle(
   return chain;
 }
 
+ProxyChain ProxyChain::WithoutLeafCredentials() const {
+  // IsValidInternal only permits Leaf servers in single-proxy chains.
+  if (is_single_proxy() && First().is_leaf_outbound()) {
+    return ProxyChain(First().scheme(), First().host_port_pair());
+  }
+  return *this;
+}
+
 void ProxyChain::Persist(base::Pickle* pickle) const {
   DCHECK(IsValid());
   pickle->WriteInt(ip_protection_chain_id_);
@@ -149,7 +157,12 @@ std::string ProxyChain::ToDebugString() const {
     if (!debug_string.empty()) {
       debug_string += ", ";
     }
-    debug_string += ProxyServerToProxyUri(proxy_server);
+    if (proxy_server.is_leaf_outbound()) {
+      debug_string += ProxyServerToProxyUri(
+          ProxyServer(proxy_server.scheme(), proxy_server.host_port_pair()));
+    } else {
+      debug_string += ProxyServerToProxyUri(proxy_server);
+    }
   }
   debug_string = base::StrCat({"[", debug_string, "]"});
   if (ip_protection_chain_id_ == 0) {
@@ -186,6 +199,8 @@ std::string ProxyChain::GetHistogramSuffix() const {
         return "VMESS";
       case ProxyServer::SCHEME_TROJAN:
         return "TROJAN";
+      case ProxyServer::SCHEME_ANYTLS:
+        return "ANYTLS";
     }
   };
 

@@ -167,6 +167,11 @@ int LeafConnectJob::DoLoop(int result) {
 
 int LeafConnectJob::DoTransportConnect() {
   DCHECK(!transport_connect_job_);
+  if (leaf_params_->protocol() == LeafOutboundProtocol::kAnyTls &&
+      (!leaf_params_->nested_proxy_connect_params().is_ssl() ||
+       leaf_params_->leaf_credential().empty())) {
+    return ERR_PROXY_CONNECTION_FAILED;
+  }
 
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
   {

@@ -81,6 +81,8 @@ EnumTraits<network::mojom::ProxyScheme, net::ProxyServer::Scheme>::ToMojom(
       return network::mojom::ProxyScheme::kVmess;
     case ProxyServer::SCHEME_TROJAN:
       return network::mojom::ProxyScheme::kTrojan;
+    case ProxyServer::SCHEME_ANYTLS:
+      return network::mojom::ProxyScheme::kAnyTls;
   }
   NOTREACHED();
 }
@@ -108,6 +110,8 @@ EnumTraits<network::mojom::ProxyScheme, net::ProxyServer::Scheme>::FromMojom(
       return ProxyServer::SCHEME_VMESS;
     case network::mojom::ProxyScheme::kTrojan:
       return ProxyServer::SCHEME_TROJAN;
+    case network::mojom::ProxyScheme::kAnyTls:
+      return ProxyServer::SCHEME_ANYTLS;
   }
   NOTREACHED();
 }
@@ -134,7 +138,7 @@ bool StructTraits<network::mojom::ProxyServerDataView, net::ProxyServer>::Read(
     return false;
   }
 
-  std::optional<std::string> credential;
+  std::optional<std::vector<uint8_t>> credential;
   if (!data.ReadCredential(&credential)) {
     return false;
   }
@@ -158,10 +162,12 @@ bool StructTraits<network::mojom::ProxyServerDataView, net::ProxyServer>::Read(
   if (!host_and_port) {
     return false;
   }
-  *out = net::ProxyServer(scheme, std::move(*host_and_port),
-                           credential.value_or(std::string()),
-                           leaf_uri_query.value_or(std::string()),
-                           leaf_uri_fragment.value_or(std::string()));
+  *out = net::ProxyServer(
+      scheme, std::move(*host_and_port),
+      credential ? std::string(base::as_string_view(*credential))
+                 : std::string(),
+      leaf_uri_query.value_or(std::string()),
+      leaf_uri_fragment.value_or(std::string()));
   return true;
 }
 

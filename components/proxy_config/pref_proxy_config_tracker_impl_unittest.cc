@@ -198,6 +198,82 @@ TEST_F(PrefProxyConfigTrackerImplTest, DynamicPrefOverrides) {
   EXPECT_TRUE(actual_config.value().auto_detect());
 }
 
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+TEST_F(PrefProxyConfigTrackerImplTest, ManagedProxyWinsOverUserLeafSelection) {
+  InitConfigService(net::ProxyConfigService::CONFIG_VALID);
+  pref_service_->SetString(proxy_config::prefs::kChromiumLeafVlessUri,
+                           "anytls://test@selected.test:443");
+  pref_service_->SetString(proxy_config::prefs::kChromiumLeafProxyHostPatterns,
+                           "*.selected.test");
+  pref_service_->SetManagedPref(
+      proxy_config::prefs::kProxy,
+      std::make_unique<base::Value>(ProxyConfigDictionary::CreateFixedServers(
+          "http://managed.test:3128", "")));
+  base::RunLoop().RunUntilIdle();
+  net::ProxyConfigWithAnnotation config;
+  ASSERT_EQ(net::ProxyConfigService::CONFIG_VALID,
+            proxy_config_service_->GetLatestProxyConfig(&config));
+  const auto& rules = config.value().proxy_rules();
+  ASSERT_FALSE(rules.single_proxies.IsEmpty());
+  EXPECT_EQ(rules.single_proxies.First(),
+            net::ProxyUriToProxyChain("http://managed.test:3128",
+                                      net::ProxyServer::SCHEME_HTTP));
+  EXPECT_FALSE(rules.reverse_bypass);
+}
+#endif
+
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && \
+    BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
+TEST_F(PrefProxyConfigTrackerImplTest, BuiltinLeafProxiesOnlyConfiguredHosts) {
+  InitConfigService(net::ProxyConfigService::CONFIG_UNSET);
+
+  const GURL selected_url("https://www.baidu.com/");
+  constexpr char kSelectedProxy[] = "anytls://test@selected.test:443";
+  const auto selected_proxy =
+      net::ProxyUriToProxyChain(kSelectedProxy, net::ProxyServer::SCHEME_HTTP);
+  const auto check_routes = [&](const char* stage,
+                                bool use_proxy_for_selected_url) {
+    SCOPED_TRACE(stage);
+    net::ProxyConfigWithAnnotation config;
+    ASSERT_EQ(net::ProxyConfigService::CONFIG_VALID,
+              proxy_config_service_->GetLatestProxyConfig(&config));
+    EXPECT_FALSE(config.value().HasAutomaticSettings());
+    const auto& rules = config.value().proxy_rules();
+
+    for (const char* url : {"https://example.test/", "http://localhost/",
+                            "http://192.0.2.1/"}) {
+      SCOPED_TRACE(url);
+      net::ProxyInfo result;
+      rules.Apply(GURL(url), &result);
+      EXPECT_TRUE(result.is_direct_only());
+    }
+
+    net::ProxyInfo result;
+    rules.Apply(selected_url, &result);
+    if (use_proxy_for_selected_url) {
+      ASSERT_FALSE(result.is_empty());
+      EXPECT_TRUE(result.proxy_chain() == selected_proxy);
+    } else {
+      EXPECT_TRUE(result.is_direct_only());
+    }
+  };
+
+  check_routes("default patterns", false);
+
+  pref_service_->SetString(proxy_config::prefs::kChromiumLeafVlessUri,
+                           kSelectedProxy);
+  pref_service_->SetString(proxy_config::prefs::kChromiumLeafProxyHostPatterns,
+                           "*.baidu.com");
+  base::RunLoop().RunUntilIdle();
+  check_routes("explicit patterns", true);
+
+  pref_service_->SetString(proxy_config::prefs::kChromiumLeafProxyHostPatterns,
+                           "");
+  base::RunLoop().RunUntilIdle();
+  check_routes("cleared patterns", false);
+}
+#endif
+
 #if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 TEST_F(PrefProxyConfigTrackerImplTest, DynamicPrefOverridesSingleBracketedUri) {
   InitConfigService(net::ProxyConfigService::CONFIG_VALID);

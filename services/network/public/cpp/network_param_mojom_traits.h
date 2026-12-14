@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/component_export.h"
+#include "base/containers/span.h"
 #include "mojo/public/cpp/base/string16_mojom_traits.h"
 #include "mojo/public/cpp/bindings/enum_traits.h"
 #include "mojo/public/cpp/bindings/struct_traits.h"
@@ -96,12 +97,13 @@ class COMPONENT_EXPORT(NETWORK_CPP_NETWORK_PARAM)
   static std::optional<net::HostPortPair> host_and_port(
       const net::ProxyServer& s);
 
-  static std::optional<std::string_view> credential(const net::ProxyServer& s) {
+  static std::optional<base::span<const uint8_t>> credential(
+      const net::ProxyServer& s) {
     const std::string& c = s.credential();
     if (c.empty()) {
       return std::nullopt;
     }
-    return c;
+    return base::as_byte_span(c);
   }
 
   static std::optional<std::string_view> leaf_uri_query(

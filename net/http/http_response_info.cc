@@ -560,7 +560,7 @@ std::unique_ptr<base::Pickle> HttpResponseInfo::MakePickleImpl(
   }
 
   if (proxy_chain.IsValid()) {
-    proxy_chain.Persist(pickle.get());
+    proxy_chain.WithoutLeafCredentials().Persist(pickle.get());
   }
 
   if (signed_body_size.has_value()) {

@@ -338,7 +338,6 @@ class ToolbarView : public views::AccessiblePaneView,
   void OnVerticalTabStripModeChanged(
       tabs::VerticalTabStripStateController* controller);
 
-  void ChromiumLeafProxyPrefButtonPressed(const ui::Event& event);
   void SetForwardButtonVisibility(bool visible);
 
   gfx::Size GetBackForwardButtonSize(bool minimum_size = false) const;
@@ -399,7 +398,6 @@ class ToolbarView : public views::AccessiblePaneView,
   raw_ptr<AvatarToolbarButton> avatar_ = nullptr;
   raw_ptr<MediaToolbarButton> media_button_ = nullptr;
   raw_ptr<BrowserAppMenuButton> app_menu_button_ = nullptr;
-  raw_ptr<ToolbarButton> chromium_leaf_proxy_pref_button_ = nullptr;
 
   // The button currently holding the lock to be shown/hidden.
   raw_ptr<glic::GlicButtonInterface> locked_expansion_button_ = nullptr;

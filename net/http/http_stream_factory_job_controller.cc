@@ -94,7 +94,7 @@ void ConvertWsToHttp(url::SchemeHostPort& input) {
 }
 
 void HistogramProxyUsed(const ProxyInfo& proxy_info, bool success) {
-  const ProxyServer::Scheme max_scheme = ProxyServer::Scheme::SCHEME_TROJAN;
+  const ProxyServer::Scheme max_scheme = ProxyServer::Scheme::SCHEME_ANYTLS;
   ProxyServer::Scheme proxy_scheme = ProxyServer::Scheme::SCHEME_INVALID;
   if (!proxy_info.is_empty() && !proxy_info.is_direct()) {
     if (proxy_info.proxy_chain().is_multi_proxy()) {
@@ -909,7 +909,8 @@ int HttpStreamFactory::JobController::DoResolveProxyComplete(int rv) {
                           ProxyServer::SCHEME_SOCKS5 |
                           ProxyServer::SCHEME_VLESS |
                           ProxyServer::SCHEME_VMESS |
-                          ProxyServer::SCHEME_TROJAN;
+                          ProxyServer::SCHEME_TROJAN |
+                          ProxyServer::SCHEME_ANYTLS;
   // WebSockets is not supported over QUIC proxies. Direct
   // WebSocket-over-HTTP/3 is supported via the `WS_OVER_H3` job type
   // when an existing QUIC session with Extended CONNECT support is

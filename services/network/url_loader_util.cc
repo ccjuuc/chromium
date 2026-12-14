@@ -679,7 +679,7 @@ mojom::URLResponseHeadPtr BuildResponseHead(
   response->was_fetched_via_cache = url_request.was_cached();
   response->is_validated = (response_info.cache_entry_status ==
                             net::HttpResponseInfo::ENTRY_VALIDATED);
-  response->proxy_chain = url_request.proxy_chain();
+  response->proxy_chain = url_request.proxy_chain().WithoutLeafCredentials();
   response->network_accessed = response_info.network_accessed;
   response->async_revalidation_requested =
       response_info.async_revalidation_requested;

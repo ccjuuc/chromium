@@ -17,8 +17,10 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/color/chrome_color_id.h"
 #include "chrome/browser/ui/side_panel/side_panel_ui.h"
+#include "chrome/browser/ui/singleton_tabs.h"
 #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
 #include "chrome/common/webui_url_constants.h"
+#include "net/net_buildflags.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/window_open_disposition.h"
 #include "ui/color/color_id.h"
@@ -57,6 +59,11 @@ constexpr int kVerticalPadding = 8;
 constexpr int kHorizontalPadding = 6;
 constexpr int kButtonSpacing = 6;
 
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && \
+    BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
+constexpr char kXenonProxyUrl[] = "chrome://xenon-proxy/";
+#endif
+
 struct SidebarShortcut {
   const char* token;
   const char* title;
@@ -65,6 +72,10 @@ struct SidebarShortcut {
 };
 
 constexpr SidebarShortcut kShortcuts[] = {
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && \
+    BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
+    {"PX", "代理节点", kXenonProxyUrl},
+#endif
     {"CRT", "证书诊断", "chrome://xenon-certificates/"},
     {"EXT", "扩展商店测试", "chrome://xenon-extension-store/"},
     {"XO", "Xenon Overlay", "chrome://xenon-overlay/"},
@@ -505,6 +516,14 @@ void XenonSidebarView::OpenShortcut(const GURL& url) {
   if (!browser_) {
     return;
   }
+
+#if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && \
+    BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
+  if (url == GURL(kXenonProxyUrl)) {
+    ShowSingletonTab(browser_, url);
+    return;
+  }
+#endif
 
 #if BUILDFLAG(ENABLE_XENON_AI)
   if (url == GURL(chrome::kChromeUIXenonAISidePanelURL)) {

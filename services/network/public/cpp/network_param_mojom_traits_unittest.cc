@@ -22,6 +22,17 @@ TEST(ProxyChain, SerializeAndDeserializeInvalid) {
   EXPECT_EQ(original, copied);
 }
 
+TEST(ProxyChain, SerializeAndDeserializeAnyTlsCredentialBytes) {
+  const net::ProxyChain original(net::ProxyServer(
+      net::ProxyServer::SCHEME_ANYTLS, net::HostPortPair("proxy.test", 443),
+      std::string("a\0\xff", 3), "sni=name.test&insecure=1", "label"));
+  ASSERT_TRUE(original.IsValid());
+  net::ProxyChain copied;
+  ASSERT_TRUE(mojo::test::SerializeAndDeserialize<network::mojom::ProxyChain>(
+      original, copied));
+  EXPECT_EQ(original, copied);
+}
+
 // TODO(crbug.com/365771838): Add tests for non-ip protection nested proxy
 // chains if support is enabled for all builds.
 TEST(ProxyChain, SerializeAndDeserialize) {

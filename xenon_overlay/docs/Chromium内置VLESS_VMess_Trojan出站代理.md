@@ -1,5 +1,25 @@
 # Chromium 内置 VLESS / VMess / Trojan 出站代理：修改步骤与实现细节
 
+## FlClash 的 AnyTLS 节点
+
+Windows 上可以把 FlClash 当前配置中的 AnyTLS 节点导入 Xenon。关闭 FlClash 后，Xenon 通过自身的网络栈连接导入的服务器。更新订阅后，再运行一次导入命令即可刷新本地列表。
+
+在源码根目录运行以下命令。加上 `--check` 可先验证配置，保留现有目录。
+
+```powershell
+python3 xenon_overlay/tools/import_flclash_nodes.py
+```
+
+对于 xlb153，节点文件位于 `%LOCALAPPDATA%\xlb153\User Data\Xenon Proxy Nodes.json`。使用其他用户数据目录时，通过 `--output` 指定该目录下的同名文件。文件包含节点凭据，应留在用户本机。
+
+在侧边栏点击“代理节点”打开 `chrome://xenon-proxy/`。导入后点击“重新加载目录”，选择节点旁的“使用”。更新订阅后，若节点地址或密码有变，请重新选择该节点。恢复内置代理时保留当前分流规则。节点目录和选中的配置都包含连接凭据，请勿共享。
+
+默认关闭分流，所有网站直连。页面可按协议筛选并切换内置 Trojan、VLESS、VMess 配置和导入的 AnyTLS 节点。单独选择节点不会打开分流。填写并保存分流域名后，仅匹配的网站使用所选节点。多个域名用逗号分隔，`*` 匹配所有域名。清空并保存，或点击“关闭分流”，即可恢复全部直连。
+
+AnyTLS 目前支持 TCP，每条 TLS 连接承载一条逻辑流。节点单独配置的跳过证书校验仅作用于该节点的外层 TLS，目标 HTTPS 网站仍由浏览器正常验签。
+
+“测试”会在隔离的网络环境里通过指定节点请求 `https://example.com/`，检查 HTTP 200 和实际代理链。每次限时 12 秒，批量测试最多并行 3 个。测试不改变当前代理，不使用浏览器登录状态。结果只保留在当前页面，重新加载目录会清除本轮结果。
+
 本文记录 Chromium 142 树内引入 **VLESS**、**VMess（AEAD）**、**Trojan** 三种 Project-V 系出站代理的完整改造路径。功能由 4 个提交分批落地，但都共享同一套骨架（统称 **Leaf 出站栈**），因此放在一篇里讲清楚。
 
 涉及的提交（按时间顺序）：
@@ -728,10 +748,10 @@ const char* const kChromiumLeafDefaultProxyUris[] = {
     // [2] Alternate: VMess (v2rayN Base64 JSON share).
     "vmess://ewogICJ2IjogIjIiLAogICJwcyI6ICJoN2M3bzE5dCIsCi...",
 };
-const char kChromiumLeafDefaultProxyHostPatterns[] = "*.baidu.com";
+const char kChromiumLeafDefaultProxyHostPatterns[] = "";
 ```
 
-`kChromiumLeafDefaultProxyUri` 取 `[0]`，写进 `prefs::kProxy` dict 的 `proxy_server` 字段；`kChromiumLeafDefaultProxyHostPatterns` 写进 `bypass_list`，并把 `reverse_bypass=true`，所以默认 **只有** `*.baidu.com` 走 Trojan，其它直连。改方案的两种方式：
+`kChromiumLeafDefaultProxyUri` 取 `[0]` 并写入 `prefs::kProxy` 的 `server` 字段。`reverse_bypass=true` 且默认分流列表为空，因此默认没有网站使用代理。
 
 - 编译期：直接改 `kChromiumLeafDefaultProxyUris[0]` / `kChromiumLeafDefaultProxyHostPatterns`。
 - 运行时：写 `kChromiumLeafVlessUri` / `kChromiumLeafProxyHostPatterns`（§5.4）；空字符串=不覆盖。

@@ -37,6 +37,7 @@ bool IsValidSchemeInt(int scheme_int) {
     case ProxyServer::SCHEME_VLESS:
     case ProxyServer::SCHEME_VMESS:
     case ProxyServer::SCHEME_TROJAN:
+    case ProxyServer::SCHEME_ANYTLS:
       return true;
     default:
       return false;
@@ -213,6 +214,7 @@ int ProxyServer::GetDefaultPortForScheme(Scheme scheme) {
     case SCHEME_VLESS:
     case SCHEME_VMESS:
     case SCHEME_TROJAN:
+    case SCHEME_ANYTLS:
       return 443;
     case SCHEME_INVALID:
       break;

@@ -92,6 +92,22 @@ TEST_F(HttpResponseInfoTest, ProxyChainPersistProxy) {
   EXPECT_TRUE(restored_response_info.WasFetchedViaProxy());
 }
 
+TEST_F(HttpResponseInfoTest, LeafProxyResponseOmitsCredentials) {
+  for (auto scheme : {ProxyServer::SCHEME_VLESS, ProxyServer::SCHEME_VMESS,
+                      ProxyServer::SCHEME_TROJAN, ProxyServer::SCHEME_ANYTLS}) {
+    const HostPortPair endpoint("proxy.example", 443);
+    const ProxyChain original(ProxyServer(scheme, endpoint, "test-password",
+                                          "sni=private.test", "private-label"));
+    const ProxyChain expected(scheme, endpoint);
+    EXPECT_EQ(expected, original.WithoutLeafCredentials());
+    response_info_.proxy_chain = original;
+    HttpResponseInfo restored;
+    PickleAndRestore(response_info_, &restored);
+    EXPECT_EQ(expected, restored.proxy_chain);
+    EXPECT_EQ(original, response_info_.proxy_chain);
+  }
+}
+
 TEST_F(HttpResponseInfoTest, PKPBypassPersistTrue) {
   response_info_.ssl_info.pkp_bypassed = true;
   HttpResponseInfo restored_response_info;

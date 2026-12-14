@@ -81,6 +81,10 @@
       <include name="IDR_XENON_REMOTE_SESSION_JS" file="webui/xenon_remote/session.js" type="BINDATA" />
       <include name="IDR_XENON_REMOTE_VIEWER_HTML" file="webui/xenon_remote/viewer.html" type="BINDATA" />
       <include name="IDR_XENON_REMOTE_VIEWER_JS" file="webui/xenon_remote/viewer.js" type="BINDATA" />
+
+      <include name="IDR_XENON_PROXY_HTML" file="webui/xenon_proxy/index.html" type="BINDATA" />
+      <include name="IDR_XENON_PROXY_CSS" file="webui/xenon_proxy/index.css" type="BINDATA" />
+      <include name="IDR_XENON_PROXY_JS" file="webui/xenon_proxy/index.js" type="BINDATA" />
     </includes>
   </release>
 </grit>

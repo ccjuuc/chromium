@@ -166,9 +166,6 @@
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/tooltip_manager.h"
 #include "ui/views/widget/widget.h"
-#include "components/proxy_config/proxy_config_pref_names.h"
-#include "net/base/proxy_string_util.h"
-#include "net/net_buildflags.h"
 
 #if defined(USE_AURA)
 #include <array>
@@ -613,18 +610,6 @@ void ToolbarView::Init() {
           contextual_tasks::ExpandButtonOption::kToolbarCloseButton) {
     AddChildView(std::make_unique<ContextualTasksCloseTabButton>(browser_));
   }
-
-#if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && \
-    BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
-  auto chromium_leaf_proxy_pref_button = std::make_unique<ToolbarButton>(
-      base::BindRepeating(&ToolbarView::ChromiumLeafProxyPrefButtonPressed,
-                          base::Unretained(this)));
-  chromium_leaf_proxy_pref_button->SetVectorIcon(kNewTabRefreshOldIcon);
-  chromium_leaf_proxy_pref_button->SetTooltipText(
-      u"写入 Leaf 代理 pref（内置 VLESS / 分流）");
-  chromium_leaf_proxy_pref_button_ =
-      AddChildView(std::move(chromium_leaf_proxy_pref_button));
-#endif
 
   LoadImages();
 
@@ -1491,23 +1476,6 @@ void ToolbarView::OnThemeChanged() {
   }
 
   SchedulePaint();
-}
-
-void ToolbarView::ChromiumLeafProxyPrefButtonPressed(const ui::Event& event) {
-  (void)event;
-#if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
-  if (!browser_ || !browser_->GetProfile()) {
-    return;
-  }
-  PrefService* prefs = browser_->GetProfile()->GetPrefs();
-  if (!prefs) {
-    return;
-  }
-  prefs->SetString(proxy_config::prefs::kChromiumLeafVlessUri,
-                   net::kChromiumLeafDefaultProxyUri);
-  prefs->SetString(proxy_config::prefs::kChromiumLeafProxyHostPatterns,
-                   net::kChromiumLeafDefaultProxyHostPatterns);
-#endif
 }
 
 bool ToolbarView::AcceleratorPressed(const ui::Accelerator& accelerator) {

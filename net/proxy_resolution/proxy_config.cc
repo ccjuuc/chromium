@@ -50,7 +50,7 @@ void AddProxyURIListToProxyList(std::string_view uri_list,
   }
 }
 
-// Leaf outbound URIs (vless/vmess/trojan) almost always contain '=' in the query
+// Leaf outbound URIs often contain '=' in the query
 // (e.g. type=ws&encryption=none). ParseFromString() splits on '=' to implement
 // "http=proxy;https=proxy", so a single vless://... line would be mis-parsed as
 // PROXY_LIST_PER_SCHEME with empty lists — everything resolves to DIRECT.
@@ -64,6 +64,8 @@ bool IsLeafOutboundProxyUriToken(std::string_view segment) {
          base::StartsWith(segment, "vmess://",
                           base::CompareCase::INSENSITIVE_ASCII) ||
          base::StartsWith(segment, "trojan://",
+                          base::CompareCase::INSENSITIVE_ASCII) ||
+         base::StartsWith(segment, "anytls://",
                           base::CompareCase::INSENSITIVE_ASCII);
 }
 
@@ -145,6 +147,28 @@ void ProxyConfig::ProxyRules::ParseFromString(std::string_view proxy_rules,
                                  allow_bracketed_proxy_chains, is_quic_allowed);
       type = Type::PROXY_LIST;
       continue;
+    }
+
+    // A protocol-specific mapping can also contain a Leaf URI. Take its
+    // entire right-hand side so the URI query continues past its first '='.
+    const size_t equals = trimmed_segment.find('=');
+    if (equals != std::string_view::npos) {
+      const auto uri = trimmed_segment.substr(equals + 1);
+      if (IsLeafOutboundProxyUriToken(uri)) {
+        const auto scheme = base::TrimWhitespaceASCII(
+            trimmed_segment.substr(0, equals), base::TRIM_ALL);
+        type = Type::PROXY_LIST_PER_SCHEME;
+        if (scheme == "socks") {
+          AddProxyURIListToProxyList(
+              uri, &fallback_proxies, ProxyServer::SCHEME_SOCKS4,
+              allow_bracketed_proxy_chains, is_quic_allowed);
+        } else if (auto* entry = MapUrlSchemeToProxyListNoFallback(scheme)) {
+          AddProxyURIListToProxyList(
+              uri, entry, ProxyServer::SCHEME_HTTP, allow_bracketed_proxy_chains,
+              is_quic_allowed);
+        }
+        continue;
+      }
     }
 
     // Have to use the constructor that takes iterators here (or copy the

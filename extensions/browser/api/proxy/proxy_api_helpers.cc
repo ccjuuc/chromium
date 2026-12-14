@@ -494,6 +494,9 @@ base::DictValue CreateProxyServerDict(const net::ProxyChain& proxy_chain) {
     case net::ProxyServer::SCHEME_TROJAN:
       scheme = "trojan";
       break;
+    case net::ProxyServer::SCHEME_ANYTLS:
+      scheme = "anytls";
+      break;
     case net::ProxyServer::SCHEME_INVALID:
       NOTREACHED();
   }

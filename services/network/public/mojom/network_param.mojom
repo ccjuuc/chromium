@@ -30,6 +30,7 @@ enum ProxyScheme {
   kVless,
   kVmess,
   kTrojan,
+  kAnyTls,
 };
 
 // Mirror of net::ProxyServer.
@@ -41,7 +42,7 @@ struct ProxyServer {
 
   // Decoded Leaf outbound userinfo (same bytes as net::ProxyServer::credential,
   // commonly UTF-8). Null or empty when not used.
-  string? credential;
+  array<uint8>? credential;
 
   // Xray-style vless/vmess/trojan sharing link: raw URI query (no '?') and
   // fragment (no '#'). Null or empty when not used.

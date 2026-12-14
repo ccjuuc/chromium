@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>代理控制</title>
+  <link rel="stylesheet" href="index.css">
+  <script type="module" src="index.js"></script>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <h1>代理控制</h1>
+      <button id="reload-catalog" type="button" disabled>重新加载目录</button>
+    </header>
+
+    <p id="page-error" class="notice error" role="alert" hidden></p>
+    <p id="page-status" role="status" class="sr-only"></p>
+
+    <div class="settings-grid">
+      <section class="panel summary" aria-labelledby="active-heading">
+        <div>
+          <h2 id="active-heading">已选代理</h2>
+          <p id="active-name" class="active-name">正在加载…</p>
+        </div>
+        <button id="restore-default" type="button" disabled>恢复内置默认</button>
+      </section>
+
+      <section class="panel routes" aria-labelledby="route-heading">
+        <div class="route-heading">
+          <h2 id="route-heading">分流域名</h2>
+          <span id="routing-status" role="status">正在加载…</span>
+        </div>
+        <form id="routes-form">
+          <label class="sr-only" for="proxy-patterns">分流域名</label>
+          <input id="proxy-patterns" type="text" spellcheck="false"
+                 autocomplete="off" aria-describedby="route-help" disabled>
+          <button id="save-patterns" type="submit" disabled>保存</button>
+          <button id="disable-routing" type="button" disabled>关闭分流</button>
+        </form>
+        <p id="route-help" class="hint">
+          留空时所有站点直连。用逗号分隔域名，支持 <code>*.example.com</code>，<code>*</code> 匹配所有域名。
+        </p>
+      </section>
+    </div>
+
+    <section class="panel nodes" aria-labelledby="nodes-heading">
+      <div class="nodes-heading">
+        <div>
+          <h2 id="nodes-heading">代理节点 <span id="node-count"></span></h2>
+          <span class="hint">通过所选节点访问 example.com，单次限时 12 秒。测试不会切换当前代理。</span>
+        </div>
+        <div class="batch-actions">
+          <button id="batch-test" type="button" disabled>测试筛选结果</button>
+          <button id="stop-tests" type="button" hidden>停止排队测试</button>
+        </div>
+      </div>
+      <div class="filters">
+        <label class="search">
+          <span class="sr-only">搜索节点名称</span>
+          <input id="node-search" type="search" placeholder="搜索节点名称"
+                 autocomplete="off">
+        </label>
+        <label class="filter">
+          <span class="sr-only">按代理协议筛选</span>
+          <select id="protocol-filter">
+            <option value="all">全部协议</option>
+            <option value="AnyTLS">AnyTLS</option>
+            <option value="VLESS">VLESS</option>
+            <option value="VMess">VMess</option>
+            <option value="Trojan">Trojan</option>
+          </select>
+        </label>
+        <label class="filter">
+          <span class="sr-only">按测试状态筛选</span>
+          <select id="status-filter">
+            <option value="all">全部状态</option>
+            <option value="ok">测试通过</option>
+            <option value="partial">有时可用</option>
+            <option value="failed">测试未通过</option>
+            <option value="untested">未测试</option>
+          </select>
+        </label>
+      </div>
+      <p id="batch-progress" class="hint" role="status" hidden></p>
+      <p id="tls-notice" class="notice warning" hidden>
+        标有「未验证证书」的节点跳过 TLS 证书验证，连接可能被中间人拦截。
+      </p>
+      <div class="node-grid node-header" aria-hidden="true">
+        <span>节点名称</span>
+        <span>测试结果</span>
+        <span>操作</span>
+      </div>
+      <ul id="node-list" aria-label="代理节点"></ul>
+      <p id="node-empty" class="empty" hidden></p>
+    </section>
+  </main>
+  <template id="node-row">
+    <li class="node-grid">
+      <div class="node-details">
+        <span class="node-name" data-field="name"></span>
+        <span class="tag protocol" data-field="protocol" hidden></span>
+        <span class="tag builtin" data-field="builtin" hidden>内置</span>
+        <span class="transport" data-field="transport" hidden></span>
+        <span class="tag warning" data-field="tls" hidden>未验证证书</span>
+      </div>
+      <div data-field="status" class="node-status"></div>
+      <div class="node-actions">
+        <button type="button" data-action="probe">测试</button>
+        <button type="button" data-action="select">使用</button>
+      </div>
+    </li>
+  </template>
+</body>
+</html>

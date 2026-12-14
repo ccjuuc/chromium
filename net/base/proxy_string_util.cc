@@ -107,6 +107,20 @@ std::string LeafCredentialFromAuthority(
   return cred;
 }
 
+std::optional<std::string> DecodeAnyTlsUriComponent(std::string_view value) {
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (value[i] != '%') {
+      continue;
+    }
+    if (i + 2 >= value.size() || !base::IsHexDigit(value[i + 1]) ||
+        !base::IsHexDigit(value[i + 2])) {
+      return std::nullopt;
+    }
+    i += 2;
+  }
+  return base::UnescapeBinaryURLComponent(value);
+}
+
 // Serializes userinfo with url::EncodeUriComponent, consistent with encoding
 // used elsewhere when building URL components (see url/url_util.h).
 std::string LeafProxyUri(const ProxyServer& proxy_server,
@@ -240,6 +254,9 @@ std::string ProxyServerToPacResultElement(const ProxyServer& proxy_server) {
       return std::string("TROJAN ") +
              ConstructHostPortString(proxy_server.GetHost(),
                                      proxy_server.GetPort());
+    case ProxyServer::SCHEME_ANYTLS:
+      return "ANYTLS " + ConstructHostPortString(proxy_server.GetHost(),
+                                                  proxy_server.GetPort());
     default:
       // Got called with an invalid scheme.
       NOTREACHED();
@@ -312,6 +329,8 @@ std::string ProxyServerToProxyUri(const ProxyServer& proxy_server) {
       return LeafProxyUri(proxy_server, "vmess://");
     case ProxyServer::SCHEME_TROJAN:
       return LeafProxyUri(proxy_server, "trojan://");
+    case ProxyServer::SCHEME_ANYTLS:
+      return LeafProxyUri(proxy_server, "anytls://");
     default:
       // Got called with an invalid scheme.
       NOTREACHED();
@@ -465,7 +484,8 @@ ProxyServer ProxySchemeHostAndPortToProxyServer(
   const bool is_leaf_outbound =
       scheme == ProxyServer::SCHEME_VLESS ||
       scheme == ProxyServer::SCHEME_VMESS ||
-      scheme == ProxyServer::SCHEME_TROJAN;
+      scheme == ProxyServer::SCHEME_TROJAN ||
+      scheme == ProxyServer::SCHEME_ANYTLS;
   if (is_leaf_outbound) {
     LeafStripUriQueryAndFragment(&authority, &leaf_query, &leaf_fragment);
   }
@@ -498,11 +518,30 @@ ProxyServer ProxySchemeHostAndPortToProxyServer(
         port_component.is_nonempty()
             ? authority.substr(port_component.begin, port_component.len)
             : "";
-    std::string cred = LeafCredentialFromAuthority(
-        authority, username_component, password_component);
+    std::string cred;
+    if (scheme == ProxyServer::SCHEME_ANYTLS) {
+      const size_t at = authority.find('@');
+      if (at == std::string_view::npos || at == 0 ||
+          authority.rfind('@') != at || !ParseAnyTlsProxyOptions(leaf_query)) {
+        return ProxyServer();
+      }
+      const std::string_view userinfo = authority.substr(0, at);
+      if (userinfo.find_first_of("/\\\r\n\t ") != std::string_view::npos) {
+        return ProxyServer();
+      }
+      auto password = DecodeAnyTlsUriComponent(userinfo);
+      if (!password) {
+        return ProxyServer();
+      }
+      cred = std::move(*password);
+    } else {
+      cred = LeafCredentialFromAuthority(authority, username_component,
+                                         password_component);
+    }
     ProxyServer base =
         ProxyServer::FromSchemeHostAndPort(scheme, hostname, port);
-    if (!base.is_valid()) {
+    if (!base.is_valid() ||
+        (scheme == ProxyServer::SCHEME_ANYTLS && base.GetPort() == 0)) {
       return ProxyServer();
     }
     return ProxyServer(scheme, base.host_port_pair(), std::move(cred),
@@ -561,6 +600,9 @@ ProxyServer::Scheme GetSchemeFromUriScheme(std::string_view scheme,
   }
   if (base::EqualsCaseInsensitiveASCII(scheme, "trojan")) {
     return ProxyServer::SCHEME_TROJAN;
+  }
+  if (base::EqualsCaseInsensitiveASCII(scheme, "anytls")) {
+    return ProxyServer::SCHEME_ANYTLS;
   }
   return ProxyServer::SCHEME_INVALID;
 }
@@ -637,6 +679,43 @@ bool LeafOutboundQueryUsesTransportTls(std::string_view leaf_uri_query) {
          base::EqualsCaseInsensitiveASCII(sec, "xtls");
 }
 
+std::optional<AnyTlsProxyOptions> ParseAnyTlsProxyOptions(
+    std::string_view query) {
+  AnyTlsProxyOptions options;
+  if (query.empty()) {
+    return options;
+  }
+  bool has_insecure = false;
+  for (std::string_view pair : base::SplitStringPiece(
+           query, "&", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
+    const size_t equals = pair.find('=');
+    if (equals == std::string_view::npos) {
+      return std::nullopt;
+    }
+    const std::string_view key = pair.substr(0, equals);
+    const std::string_view value = pair.substr(equals + 1);
+    if (key == "sni" && options.server_name.empty()) {
+      auto decoded = DecodeAnyTlsUriComponent(value);
+      if (!decoded || decoded->find_first_of("%:/\\") != std::string::npos) {
+        return std::nullopt;
+      }
+      url::CanonHostInfo host_info;
+      options.server_name = CanonicalizeHost(*decoded, &host_info);
+      if (host_info.family != url::CanonHostInfo::NEUTRAL ||
+          !IsCanonicalizedHostCompliant(options.server_name)) {
+        return std::nullopt;
+      }
+    } else if (key == "insecure" && !has_insecure &&
+               (value == "0" || value == "1")) {
+      has_insecure = true;
+      options.skip_certificate_verification = value == "1";
+    } else {
+      return std::nullopt;
+    }
+  }
+  return options;
+}
+
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && BUILDFLAG(CHROMIUM_LEAF_BUILTIN_DEFAULT_PROXY)
 // Defaults seeded into prefs::kProxy when the builtin Leaf profile default is
 // used. For runtime overrides from browser code, set profile string prefs
@@ -665,11 +744,14 @@ const char* const kChromiumLeafDefaultProxyUris[] = {
 const size_t kChromiumLeafDefaultProxyUriCount =
     sizeof(kChromiumLeafDefaultProxyUris) / sizeof(kChromiumLeafDefaultProxyUris[0]);
 const char* const kChromiumLeafDefaultProxyUri = kChromiumLeafDefaultProxyUris[0];
-// Pre-seed host patterns (same syntax as proxy bypass_list) for use with
-// reverse_bypass=true in prefs: only matching hosts use the fixed proxy (vmess
-// test target: *.baidu.com); other traffic is direct. kChromiumLeafProxyHostPatterns
-// overrides after load.
-const char kChromiumLeafDefaultProxyHostPatterns[] = "*.baidu.com";
+
+base::span<const char* const> ChromiumLeafDefaultProxyUris() {
+  return kChromiumLeafDefaultProxyUris;
+}
+
+// With reverse_bypass=true an empty list keeps every site direct. Choosing
+// an outbound server alone must never enable routing.
+const char kChromiumLeafDefaultProxyHostPatterns[] = "";
 #endif
 
 }  // namespace net

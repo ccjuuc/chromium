@@ -104,6 +104,10 @@ class NET_EXPORT ProxyChain {
   // invalid object.
   void Persist(base::Pickle* pickle) const;
 
+  // Retain the endpoint for response metadata, without forwarding Leaf
+  // authentication or private URI parameters to renderers or the HTTP cache.
+  ProxyChain WithoutLeafCredentials() const;
+
   // Get ProxyServer at index in chain. This is not valid for direct or invalid
   // proxy chains.
   const ProxyServer& GetProxyServer(size_t chain_index) const;

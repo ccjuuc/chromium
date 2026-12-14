@@ -980,6 +980,7 @@ void HttpProxyConnectJob::EmitConnectLatency(NextProto http_version,
     case ProxyServer::SCHEME_VLESS:
     case ProxyServer::SCHEME_VMESS:
     case ProxyServer::SCHEME_TROJAN:
+    case ProxyServer::SCHEME_ANYTLS:
     default:
       NOTREACHED();
   }

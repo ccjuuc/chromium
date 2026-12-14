@@ -990,6 +990,21 @@ TEST(ProxyConfigTest, ParseFromString_LeafOutboundUriWithEqualsInQuery) {
   EXPECT_TRUE(rules.proxies_for_https.IsEmpty());
 }
 
+TEST(ProxyConfigTest, ParseFromString_AnyTlsPreservesProxyOptions) {
+  for (std::string_view prefix : {"", "https="}) {
+    ProxyConfig::ProxyRules rules;
+    rules.ParseFromString(std::string(prefix) +
+                          "anytls://pass@proxy.test?sni=name.test&insecure=1");
+    ProxyInfo result;
+    rules.Apply(GURL("https://origin.test"), &result);
+    ASSERT_FALSE(result.is_empty());
+    ASSERT_FALSE(result.is_direct());
+    const ProxyServer& server = result.proxy_chain().First();
+    ASSERT_TRUE(server.is_anytls());
+    EXPECT_EQ(server.leaf_uri_query(), "sni=name.test&insecure=1");
+  }
+}
+
 static const char kWsUrl[] = "ws://example.com/echo";
 static const char kWssUrl[] = "wss://example.com/echo";
 

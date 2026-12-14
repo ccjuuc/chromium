@@ -32,6 +32,8 @@
 
 namespace net {
 
+class LeafAnyTlsSession;
+
 // StreamSocket: TCP (and optional WebSocket-framed) VLESS outbound handshake on
 // the transport matches SOCKS5ClientSocket — async Read/Write, no raw
 // PlatformSocketDescriptor.
@@ -109,6 +111,8 @@ class NET_EXPORT_PRIVATE LeafClientSocket : public StreamSocket {
   void IssueTcpVlessAddonRead(scoped_refptr<IOBuffer> user_buf,
                               int user_buf_len);
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+  void OnAnyTlsConnectComplete(int result);
+  int FinishAnyTlsConnect(int result);
   void OnVisionTransportRead(int result);
   void OnVmessTransportRead(scoped_refptr<IOBuffer> user_buf,
                             int user_buf_len,
@@ -172,6 +176,7 @@ class NET_EXPORT_PRIVATE LeafClientSocket : public StreamSocket {
   static constexpr int kWsReadChunk = 32 * 1024;
   static constexpr int kHandshakeHeaderReadChunk = 4096;
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
+  std::unique_ptr<LeafAnyTlsSession> anytls_session_;
   std::unique_ptr<LeafVlessVisionParser> vision_parser_;
   std::vector<uint8_t> vision_rx_queue_;
   scoped_refptr<IOBuffer> vision_pending_user_buf_;
