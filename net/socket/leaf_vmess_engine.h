@@ -12,11 +12,12 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 #include "base/containers/span.h"
-#include "base/memory/raw_ptr.h"
 #include "net/base/net_export.h"
 
 namespace net::chromium_leaf {
@@ -59,48 +60,32 @@ class NET_EXPORT_PRIVATE LeafVmessStreamEngine {
 
   void QueuePlainText(base::span<const uint8_t> data);
   bool ProduceCipherText(std::vector<uint8_t>* out_cipher);
+  bool HasPartialResponse() const {
+    return rx_offset_ != rx_queue_.size() || chunk_length_ ||
+           (response_header_length_ && !response_header_done_);
+  }
   bool response_header_done() const { return response_header_done_; }
 
  private:
-  enum class ReadState {
-    kResponseHeader,
-    kChunkLength,
-    kChunkData,
-    kDrainPlain
-  };
+  struct BodyCipher;
+
   bool DecryptResponseHeader();
-  bool SealPayloadChunkWithPadding(base::span<const uint8_t> plain,
-                                   uint16_t padding_size,
-                                   std::vector<uint8_t>* frame);
-
-  bool AeadSealBody(std::vector<uint8_t>* in_out_plain_then_cipher);
-  bool AeadOpenBody(std::vector<uint8_t>* in_out);
-
-  std::array<uint8_t, 12> NextEncNonce();
-  std::array<uint8_t, 12> NextDecNonce();
 
   VmessSessionMaterial session_;
+  std::unique_ptr<BodyCipher> encoder_;
+  std::unique_ptr<BodyCipher> decoder_;
+
   std::vector<uint8_t> rx_queue_;
-  ReadState read_state_ = ReadState::kResponseHeader;
-  uint16_t chunk_length_pending_ = 0;
+  size_t rx_offset_ = 0;
+  std::optional<size_t> chunk_length_;
   size_t chunk_padding_ = 0;
-  size_t chunk_got_ = 0;
-  std::vector<uint8_t> chunk_buf_;
-  std::vector<uint8_t> plain_drain_;
+  std::optional<size_t> response_header_length_;
   bool response_header_done_ = false;
   bool read_failed_ = false;
 
   std::vector<uint8_t> tx_plain_;
-  uint16_t enc_chunk_nonce_ = 0xffff;
-  uint16_t dec_chunk_nonce_ = 0xffff;
-
-  // Opaque shake state (LeafVmessShakeMask in .cc); void* until type is local to
-  // the .cc translation unit.
-  raw_ptr<void> enc_shake_;
-  raw_ptr<void> dec_shake_;
-
-  int resp_hdr_phase_ = 0;
-  size_t resp_inner_len_ = 0;
+  size_t tx_offset_ = 0;
+  bool write_failed_ = false;
 
   static constexpr size_t kTagLen = 16;
   static constexpr size_t kMaxPayload = 0x4000;

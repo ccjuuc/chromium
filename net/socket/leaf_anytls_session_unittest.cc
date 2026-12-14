@@ -197,11 +197,64 @@ TEST_P(LeafAnyTlsSessionTest,
   EXPECT_EQ(65535, callback.GetResult(session.Write(
                        buffer.get(), buffer->size(), callback.callback(),
                        TRAFFIC_ANNOTATION_FOR_TESTS)));
+  auto next = base::MakeRefCounted<StringIOBuffer>("next");
+  EXPECT_EQ(4, callback.GetResult(session.Write(
+                   next.get(), next->size(), callback.callback(),
+                   TRAFFIC_ANNOTATION_FOR_TESTS)));
   const auto frames = ReadFrames(transport.output().subspan(kAuthSize));
-  ASSERT_EQ(4u, frames.size());
-  EXPECT_EQ(2, frames.back().command);
-  EXPECT_EQ(1u, frames.back().stream);
-  EXPECT_EQ(std::string(65535, 'x'), frames.back().payload);
+  ASSERT_EQ(5u, frames.size());
+  EXPECT_EQ(2, frames[3].command);
+  EXPECT_EQ(1u, frames[3].stream);
+  EXPECT_EQ(std::string(65535, 'x'), frames[3].payload);
+  EXPECT_EQ(2, frames[4].command);
+  EXPECT_EQ(1u, frames[4].stream);
+  EXPECT_EQ("next", frames[4].payload);
+}
+
+TEST_P(LeafAnyTlsSessionTest, ReadsFragmentedMaximumFrameAndFollowingFrames) {
+  constexpr size_t kReadChunk = 16 * 1024;
+  constexpr size_t kMaxPayload = 65535;
+  std::vector<uint8_t> server;
+  AppendFrame(server, 7, 1);
+  const std::string payload = std::string(kReadChunk, 'a') +
+                              std::string(kMaxPayload - kReadChunk, 'b');
+  AppendFrame(server, 2, 1, payload);
+  AppendFrame(server, 2, 1, "next");
+  AppendFrame(server, 3, 1);
+  const auto bytes = base::span(server);
+  const MockRead reads[] = {
+      MockRead(GetParam(), bytes.first(kReadChunk)),
+      MockRead(GetParam(), bytes.subspan(kReadChunk, kReadChunk)),
+      MockRead(GetParam(), bytes.subspan(kReadChunk * 2, kReadChunk)),
+      MockRead(GetParam(), bytes.subspan(kReadChunk * 3, kReadChunk)),
+      MockRead(GetParam(), bytes.subspan(kReadChunk * 4)),
+  };
+  StaticSocketDataProvider provider(reads, {});
+  RecordingSocket transport(&provider, GetParam());
+  TestCompletionCallback callback;
+  ASSERT_EQ(OK, transport.Connect(callback.callback()));
+  LeafAnyTlsSession session(transport, TRAFFIC_ANNOTATION_FOR_TESTS);
+  ASSERT_EQ(OK, callback.GetResult(session.Connect(
+                    kTestPassword, HostPortPair("127.0.0.1", 80),
+                    callback.callback())));
+  EXPECT_FALSE(session.IsIdle());
+  auto buffer = base::MakeRefCounted<IOBufferWithSize>(kMaxPayload);
+  ASSERT_EQ(11, callback.GetResult(session.Read(buffer.get(), 11,
+                                               callback.callback())));
+  EXPECT_EQ(std::string_view(payload).substr(0, 11),
+            base::as_string_view(buffer->first(11u)));
+  EXPECT_FALSE(session.IsIdle());
+  ASSERT_EQ(static_cast<int>(kMaxPayload - 11),
+            callback.GetResult(session.Read(buffer.get(), buffer->size(),
+                                            callback.callback())));
+  EXPECT_EQ(std::string_view(payload).substr(11),
+            base::as_string_view(buffer->first(kMaxPayload - 11)));
+  ASSERT_EQ(4, callback.GetResult(session.Read(buffer.get(), buffer->size(),
+                                              callback.callback())));
+  EXPECT_EQ("next", base::as_string_view(buffer->first(4u)));
+  EXPECT_EQ(0, callback.GetResult(session.Read(buffer.get(), buffer->size(),
+                                              callback.callback())));
+  EXPECT_FALSE(session.IsOpen());
 }
 
 TEST_P(LeafAnyTlsSessionTest, FailedStreamOpen) {

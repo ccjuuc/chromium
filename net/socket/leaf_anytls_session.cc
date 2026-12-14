@@ -43,6 +43,7 @@ constexpr uint8_t kServerSettings = 10;
 constexpr uint32_t kStream = 1;
 constexpr size_t kHeaderLength = 7;
 constexpr size_t kMaxFrameData = std::numeric_limits<uint16_t>::max();
+constexpr int kMaxFrameSize = kHeaderLength + kMaxFrameData;
 constexpr size_t kAuthPadding = 30;
 constexpr int kWireReadSize = 16 * 1024;
 constexpr int kPaddingCheck = -1;
@@ -113,6 +114,31 @@ std::vector<uint8_t> EncodeDestination(const HostPortPair& destination) {
 
 }  // namespace
 
+class LeafAnyTlsSession::WriteBuffer : public IOBuffer {
+ public:
+  WriteBuffer() = default;
+  explicit WriteBuffer(std::vector<uint8_t> bytes) : storage_(std::move(bytes)) {
+    SetSpan(storage_);
+  }
+
+  void AssignPushFrame(base::span<const uint8_t> payload) {
+    ClearSpan();
+    storage_.resize(kHeaderLength + payload.size());
+    SetSpan(storage_);
+    span()[0] = kPush;
+    span().subspan<1, 4>().copy_from(base::U32ToBigEndian(kStream));
+    span().subspan<5, 2>().copy_from(base::U16ToBigEndian(payload.size()));
+    span().subspan(kHeaderLength).copy_from(payload);
+  }
+
+  void Consume(int size) { SetSpan(span().subspan(static_cast<size_t>(size))); }
+
+ private:
+  ~WriteBuffer() override { ClearSpan(); }
+
+  std::vector<uint8_t> storage_;
+};
+
 LeafAnyTlsSession::LeafAnyTlsSession(StreamSocket& transport,
                                      NetworkTrafficAnnotationTag annotation)
     : transport_(transport), traffic_annotation_(annotation) {
@@ -139,7 +165,8 @@ int LeafAnyTlsSession::Connect(std::string_view password,
   AppendFrame(startup, kSettings, 0, base::as_byte_span(kClientSettings));
   AppendFrame(startup, kSyn, kStream);
   AppendFrame(startup, kPush, kStream, address);
-  QueuePaddedWrite(std::move(startup), traffic_annotation_);
+  QueuePaddedWrite(std::move(startup), traffic_annotation_,
+                   TakePaddingPattern());
 
   const int result = PumpConnect();
   if (result == ERR_IO_PENDING) {
@@ -181,10 +208,20 @@ int LeafAnyTlsSession::Write(IOBuffer* buffer,
     return ERR_INVALID_ARGUMENT;
   }
   const auto bytes = buffer->first(std::min<size_t>(length, kMaxFrameData));
-  std::vector<uint8_t> frame;
-  frame.reserve(kHeaderLength + bytes.size());
-  AppendFrame(frame, kPush, kStream, bytes);
-  QueuePaddedWrite(std::move(frame), annotation);
+  const auto pattern = TakePaddingPattern();
+  if (pattern.empty()) {
+    if (!write_frame_) {
+      write_frame_ = base::MakeRefCounted<WriteBuffer>();
+    }
+    // A user write completes after its frame leaves the transport queue.
+    write_frame_->AssignPushFrame(bytes);
+    writes_.push_back({write_frame_, annotation});
+  } else {
+    std::vector<uint8_t> frame;
+    frame.reserve(kHeaderLength + bytes.size());
+    AppendFrame(frame, kPush, kStream, bytes);
+    QueuePaddedWrite(std::move(frame), annotation, pattern);
+  }
   const int result = DrainWrites();
   if (result == ERR_IO_PENDING) {
     user_write_length_ = static_cast<int>(bytes.size());
@@ -198,21 +235,49 @@ bool LeafAnyTlsSession::IsOpen() const {
 }
 
 bool LeafAnyTlsSession::IsIdle() const {
-  return IsOpen() && incoming_.empty() && plaintext_.empty() &&
-         writes_.empty() && !reading_;
+  return IsOpen() && !reading_ && read_offset_ == read_end_ && writes_.empty();
 }
 
 void LeafAnyTlsSession::QueueWrite(std::vector<uint8_t> bytes,
                                    NetworkTrafficAnnotationTag annotation) {
-  auto io_buffer = base::MakeRefCounted<VectorIOBuffer>(std::move(bytes));
   writes_.push_back(
-      {base::MakeRefCounted<DrainableIOBuffer>(io_buffer, io_buffer->size()),
-       annotation});
+      {base::MakeRefCounted<WriteBuffer>(std::move(bytes)), annotation});
 }
 
 void LeafAnyTlsSession::QueuePaddedWrite(
     std::vector<uint8_t> bytes,
-    NetworkTrafficAnnotationTag annotation) {
+    NetworkTrafficAnnotationTag annotation,
+    base::span<const PaddingRange> pattern) {
+  size_t offset = 0;
+  for (const auto& [min, max] : pattern) {
+    auto remaining = base::span(bytes).subspan(offset);
+    if (min == kPaddingCheck) {
+      if (remaining.empty()) {
+        break;
+      }
+      continue;
+    }
+    const size_t target = base::RandIntInclusive(min, max);
+    const auto prefix = remaining.first(std::min(remaining.size(), target));
+    std::vector<uint8_t> record(prefix.begin(), prefix.end());
+    if (prefix.empty()) {
+      AppendWaste(record, target);
+    } else if (target - prefix.size() > kHeaderLength) {
+      AppendWaste(record, target - prefix.size() - kHeaderLength);
+    }
+    offset += prefix.size();
+    QueueWrite(std::move(record), annotation);
+  }
+  if (offset) {
+    bytes.erase(bytes.begin(), bytes.begin() + offset);
+  }
+  if (!bytes.empty()) {
+    QueueWrite(std::move(bytes), annotation);
+  }
+}
+
+base::span<const LeafAnyTlsSession::PaddingRange>
+LeafAnyTlsSession::TakePaddingPattern() {
   const unsigned int packet = packet_;
   if (packet_ < kMaxPaddingPackets) {
     ++packet_;
@@ -220,34 +285,10 @@ void LeafAnyTlsSession::QueuePaddedWrite(
   if (packet < padding_stop_) {
     const auto pattern = padding_.find(packet);
     if (pattern != padding_.end()) {
-      size_t offset = 0;
-      for (const auto& [min, max] : pattern->second) {
-        auto remaining = base::span(bytes).subspan(offset);
-        if (min == kPaddingCheck) {
-          if (remaining.empty()) {
-            break;
-          }
-          continue;
-        }
-        const size_t target = base::RandIntInclusive(min, max);
-        const auto prefix = remaining.first(std::min(remaining.size(), target));
-        std::vector<uint8_t> record(prefix.begin(), prefix.end());
-        if (prefix.empty()) {
-          AppendWaste(record, target);
-        } else if (target - prefix.size() > kHeaderLength) {
-          AppendWaste(record, target - prefix.size() - kHeaderLength);
-        }
-        offset += prefix.size();
-        QueueWrite(std::move(record), annotation);
-      }
-      if (offset) {
-        bytes.erase(bytes.begin(), bytes.begin() + offset);
-      }
+      return pattern->second;
     }
   }
-  if (!bytes.empty()) {
-    QueueWrite(std::move(bytes), annotation);
-  }
+  return {};
 }
 
 void LeafAnyTlsSession::ApplyPaddingScheme(std::string_view scheme) {
@@ -313,7 +354,7 @@ int LeafAnyTlsSession::DrainWrites() {
   while (!writes_.empty()) {
     auto& next = writes_.front();
     const int result =
-        transport_->Write(next.buffer.get(), next.buffer->BytesRemaining(),
+        transport_->Write(next.buffer.get(), next.buffer->size(),
                           base::BindOnce(&LeafAnyTlsSession::OnWriteComplete,
                                          weak_factory_.GetWeakPtr()),
                           next.annotation);
@@ -324,8 +365,8 @@ int LeafAnyTlsSession::DrainWrites() {
     if (result <= 0) {
       return Fail(result == 0 ? ERR_CONNECTION_CLOSED : result);
     }
-    next.buffer->DidConsume(result);
-    if (!next.buffer->BytesRemaining()) {
+    next.buffer->Consume(result);
+    if (!next.buffer->size()) {
       writes_.pop_front();
     }
   }
@@ -355,28 +396,23 @@ int LeafAnyTlsSession::PumpRead() {
     if (!user_read_ && open_) {
       return OK;
     }
-    if (!plaintext_.empty()) {
-      const auto available = base::span(plaintext_).subspan(plaintext_offset_);
-      const size_t size = std::min<size_t>(available.size(), user_read_length_);
-      user_read_->first(size).copy_from(available.first(size));
-      plaintext_offset_ += size;
-      if (plaintext_offset_ == plaintext_.size()) {
-        plaintext_.clear();
-        plaintext_offset_ = 0;
-      }
+    if (payload_remaining_) {
+      const size_t size = std::min<size_t>(payload_remaining_, user_read_length_);
+      user_read_->first(size).copy_from(UnreadData().first(size));
+      read_offset_ += size;
+      payload_remaining_ -= size;
       return static_cast<int>(size);
     }
     if (stream_closed_ || transport_eof_) {
       if (!open_) {
         return Fail(ERR_TUNNEL_CONNECTION_FAILED);
       }
-      return incoming_.empty() ? OK : Fail(ERR_INVALID_RESPONSE);
+      return UnreadData().empty() ? OK : Fail(ERR_INVALID_RESPONSE);
     }
-    if (!wire_read_) {
-      wire_read_ = base::MakeRefCounted<IOBufferWithSize>(kWireReadSize);
-    }
+    PrepareReadBuffer();
     const int result =
-        transport_->Read(wire_read_.get(), wire_read_->size(),
+        transport_->Read(wire_read_.get(),
+                         std::min(wire_read_->size(), kWireReadSize),
                          base::BindOnce(&LeafAnyTlsSession::OnReadComplete,
                                         weak_factory_.GetWeakPtr()));
     if (result == ERR_IO_PENDING) {
@@ -387,7 +423,7 @@ int LeafAnyTlsSession::PumpRead() {
       return Fail(result);
     }
     transport_eof_ = result == 0;
-    Append(incoming_, wire_read_->first(static_cast<size_t>(result)));
+    read_end_ += result;
   }
 }
 
@@ -398,8 +434,8 @@ void LeafAnyTlsSession::OnWriteComplete(int result) {
     return;
   }
   auto& front = writes_.front().buffer;
-  front->DidConsume(result);
-  if (!front->BytesRemaining()) {
+  front->Consume(result);
+  if (!front->size()) {
     writes_.pop_front();
   }
   const int next = DrainWrites();
@@ -433,7 +469,7 @@ void LeafAnyTlsSession::OnReadComplete(int result) {
     return;
   }
   transport_eof_ = result == 0;
-  Append(incoming_, wire_read_->first(static_cast<size_t>(result)));
+  read_end_ += result;
   const int next = PumpRead();
   if (next == ERR_IO_PENDING) {
     return;
@@ -445,10 +481,43 @@ void LeafAnyTlsSession::OnReadComplete(int result) {
   }
 }
 
+base::span<const uint8_t> LeafAnyTlsSession::UnreadData() const {
+  if (!wire_read_) {
+    return {};
+  }
+  return wire_read_->everything().subspan(read_offset_,
+                                         read_end_ - read_offset_);
+}
+
+void LeafAnyTlsSession::PrepareReadBuffer() {
+  if (!wire_read_) {
+    wire_read_ = base::MakeRefCounted<GrowableIOBuffer>();
+    wire_read_->SetCapacity(kWireReadSize);
+    return;
+  }
+  if (read_offset_ == read_end_) {
+    read_offset_ = 0;
+    read_end_ = 0;
+  } else if (read_end_ == static_cast<size_t>(wire_read_->capacity())) {
+    if (read_offset_) {
+      const auto unread = UnreadData();
+      wire_read_->everything().copy_prefix_from(unread);
+      read_end_ = unread.size();
+      read_offset_ = 0;
+    } else {
+      wire_read_->SetCapacity(std::min(wire_read_->capacity() * 2,
+                                       kMaxFrameSize));
+    }
+  }
+  const int offset = static_cast<int>(read_end_);
+  if (wire_read_->offset() != offset) {
+    wire_read_->set_offset(offset);
+  }
+}
+
 int LeafAnyTlsSession::ConsumeFrames() {
-  size_t consumed = 0;
-  while (plaintext_.empty() && !stream_closed_) {
-    const auto remaining = base::span(incoming_).subspan(consumed);
+  while (!payload_remaining_ && !stream_closed_) {
+    const auto remaining = UnreadData();
     if (remaining.size() < kHeaderLength) {
       break;
     }
@@ -458,21 +527,29 @@ int LeafAnyTlsSession::ConsumeFrames() {
     }
     const uint8_t command = remaining[0];
     const uint32_t stream = base::U32FromBigEndian(remaining.subspan<1, 4>());
+    if (command == kPush) {
+      if (stream != kStream || !open_) {
+        return Fail(ERR_INVALID_RESPONSE);
+      }
+      // Complete payloads stay in the read buffer until copied to the caller.
+      read_offset_ += kHeaderLength;
+      payload_remaining_ = length;
+      continue;
+    }
     const int result =
         HandleFrame(command, stream, remaining.subspan(kHeaderLength, length));
     if (result != OK) {
       return result;
     }
-    consumed += kHeaderLength + length;
+    read_offset_ += kHeaderLength + length;
     if (command == kSynAck || heart_response_pending_) {
       break;
     }
   }
-  incoming_.erase(incoming_.begin(), incoming_.begin() + consumed);
   if (stream_closed_) {
     // FIN is the end of this stream, even if the peer leaves its TLS session
     // open for additional streams. Only this session's first stream is used.
-    incoming_.clear();
+    read_offset_ = read_end_;
   }
   return OK;
 }
@@ -502,12 +579,6 @@ int LeafAnyTlsSession::HandleFrame(uint8_t command,
       }
       open_ = true;
       return OK;
-    case kPush:
-      if (stream != kStream || !open_) {
-        return Fail(ERR_INVALID_RESPONSE);
-      }
-      plaintext_.assign(data.begin(), data.end());
-      return OK;
     case kFin:
       if (stream != kStream || !data.empty()) {
         return Fail(ERR_INVALID_RESPONSE);
@@ -520,7 +591,8 @@ int LeafAnyTlsSession::HandleFrame(uint8_t command,
       }
       std::vector<uint8_t> response;
       AppendFrame(response, kHeartResponse, stream);
-      QueuePaddedWrite(std::move(response), traffic_annotation_);
+      QueuePaddedWrite(std::move(response), traffic_annotation_,
+                       TakePaddingPattern());
       const int result = DrainWrites();
       if (result == ERR_IO_PENDING) {
         // Stop consuming frames until this reply is written. A peer sending

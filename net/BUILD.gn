@@ -3204,6 +3204,8 @@ target(_test_target_type, "net_unittests") {
     "socket/connect_job_factory_unittest.cc",
     "socket/connect_job_params_factory_unittest.cc",
     "socket/leaf_anytls_session_unittest.cc",
+    "socket/leaf_client_socket_unittest.cc",
+    "socket/leaf_vmess_engine_unittest.cc",
     "socket/connect_job_test_util.cc",
     "socket/connect_job_test_util.h",
     "socket/connect_job_unittest.cc",

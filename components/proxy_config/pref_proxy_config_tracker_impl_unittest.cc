@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "base/files/file_path.h"
 #include "base/json/json_reader.h"
@@ -220,6 +221,40 @@ TEST_F(PrefProxyConfigTrackerImplTest, ManagedProxyWinsOverUserLeafSelection) {
                                       net::ProxyServer::SCHEME_HTTP));
   EXPECT_FALSE(rules.reverse_bypass);
 }
+
+TEST_F(PrefProxyConfigTrackerImplTest, UserLeafSplitRoutingCanBeReenabled) {
+  InitConfigService(net::ProxyConfigService::CONFIG_VALID);
+
+  constexpr char kSelectedProxy[] = "anytls://test@selected.test:443";
+  pref_service_->SetDict(proxy_config::prefs::kProxy,
+                         ProxyConfigDictionary::CreateFixedServers(
+                             kSelectedProxy, "", /*reverse_bypass=*/true));
+  base::RunLoop().RunUntilIdle();
+
+  net::ProxyConfigWithAnnotation config;
+  ASSERT_EQ(net::ProxyConfigService::CONFIG_VALID,
+            proxy_config_service_->GetLatestProxyConfig(&config));
+  EXPECT_FALSE(config.value().HasAutomaticSettings());
+  EXPECT_TRUE(config.value().proxy_rules().empty());
+  EXPECT_TRUE(config.value().proxy_rules().single_proxies.IsEmpty());
+
+  auto dictionary = pref_service_->GetDict(proxy_config::prefs::kProxy).Clone();
+  const auto* saved_proxy = dictionary.FindString("server");
+  ASSERT_TRUE(saved_proxy);
+  EXPECT_EQ(*saved_proxy, kSelectedProxy);
+  dictionary.Set("bypass_list", "*.routed.test");
+  pref_service_->SetDict(proxy_config::prefs::kProxy, std::move(dictionary));
+  base::RunLoop().RunUntilIdle();
+
+  ASSERT_EQ(net::ProxyConfigService::CONFIG_VALID,
+            proxy_config_service_->GetLatestProxyConfig(&config));
+  net::ProxyInfo result;
+  config.value().proxy_rules().Apply(GURL("https://www.routed.test/"), &result);
+  ASSERT_FALSE(result.is_empty());
+  EXPECT_EQ(result.proxy_chain(),
+            net::ProxyUriToProxyChain(kSelectedProxy,
+                                      net::ProxyServer::SCHEME_HTTP));
+}
 #endif
 
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF) && \
@@ -239,6 +274,11 @@ TEST_F(PrefProxyConfigTrackerImplTest, BuiltinLeafProxiesOnlyConfiguredHosts) {
               proxy_config_service_->GetLatestProxyConfig(&config));
     EXPECT_FALSE(config.value().HasAutomaticSettings());
     const auto& rules = config.value().proxy_rules();
+    if (!use_proxy_for_selected_url) {
+      EXPECT_TRUE(rules.empty());
+      EXPECT_TRUE(rules.single_proxies.IsEmpty());
+      EXPECT_FALSE(rules.reverse_bypass);
+    }
 
     for (const char* url : {"https://example.test/", "http://localhost/",
                             "http://192.0.2.1/"}) {
@@ -255,6 +295,7 @@ TEST_F(PrefProxyConfigTrackerImplTest, BuiltinLeafProxiesOnlyConfiguredHosts) {
       EXPECT_TRUE(result.proxy_chain() == selected_proxy);
     } else {
       EXPECT_TRUE(result.is_direct_only());
+      EXPECT_FALSE(result.did_bypass_proxy());
     }
   };
 
@@ -271,6 +312,13 @@ TEST_F(PrefProxyConfigTrackerImplTest, BuiltinLeafProxiesOnlyConfiguredHosts) {
                            "");
   base::RunLoop().RunUntilIdle();
   check_routes("cleared patterns", false);
+
+  EXPECT_EQ(kSelectedProxy, pref_service_->GetString(
+                                proxy_config::prefs::kChromiumLeafVlessUri));
+  pref_service_->SetString(proxy_config::prefs::kChromiumLeafProxyHostPatterns,
+                           "*.baidu.com");
+  base::RunLoop().RunUntilIdle();
+  check_routes("restored patterns", true);
 }
 #endif
 

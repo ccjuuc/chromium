@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -94,46 +95,22 @@ class NET_EXPORT_PRIVATE LeafClientSocket : public StreamSocket {
     kWsWriteFrameComplete,
   };
 
-  int ReadWithoutFraming(IOBuffer* buf,
-                         int buf_len,
-                         CompletionOnceCallback callback);
-  int ReadWithWsFraming(IOBuffer* buf,
-                        int buf_len,
-                        CompletionOnceCallback callback);
-  void OnWsTransportRead(int result);
-  void OnWsTransportWrite(int result);
-  void OnTcpVlessStripReadComplete(scoped_refptr<IOBuffer> user_buf,
-                                   int user_buf_len,
-                                   int result);
-  void OnTcpStripFinalReadComplete(int result);
-  void CompleteTcpVlessStripAndIssueUserRead(scoped_refptr<IOBuffer> user_buf,
-                                             int user_buf_len);
-  void IssueTcpVlessAddonRead(scoped_refptr<IOBuffer> user_buf,
-                              int user_buf_len);
+  bool HasBufferedInput() const;
+  bool NeedsFramedRead() const;
+  int ReadWsHeader(base::span<const uint8_t> input);
+  size_t SkipVlessResponse(base::span<const uint8_t> input);
+  int PumpFramedRead();
+  void OnFramedRead(int result);
+  int FinishFramedRead(int result);
+  int FlushFramedWrites(NetworkTrafficAnnotationTag annotation);
+  void OnFramedWrite(NetworkTrafficAnnotationTag annotation, int result);
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
   void OnAnyTlsConnectComplete(int result);
   int FinishAnyTlsConnect(int result);
-  void OnVisionTransportRead(int result);
-  void OnVmessTransportRead(scoped_refptr<IOBuffer> user_buf,
-                            int user_buf_len,
-                            int result);
-  void OnVmessTransportWrite(int result);
-  int WriteVmessOutgoing(IOBuffer* buf,
-                         int buf_len,
-                         CompletionOnceCallback callback,
-                         const NetworkTrafficAnnotationTag& traffic_annotation);
-  int FlushVmessCipherWrites(const NetworkTrafficAnnotationTag& traffic_annotation);
 #endif
 
   void OnHandshakeIOComplete(int result);
   int DoHandshakeLoop(int result);
-
-  bool PopOneWebSocketFrame(std::vector<uint8_t>* accumulator,
-                            std::vector<uint8_t>* payload_out,
-                            bool* fin_out,
-                            uint8_t* opcode_out);
-
-  bool PullNextCompleteWsMessageIntoPending();
 
   std::unique_ptr<StreamSocket> transport_socket_;
   HostPortPair destination_;
@@ -158,45 +135,35 @@ class NET_EXPORT_PRIVATE LeafClientSocket : public StreamSocket {
   std::vector<uint8_t> handshake_vless_hdr_;
   std::string handshake_type_;
   std::string handshake_ws_http_str_;
-  std::array<uint8_t, 2> handshake_tcp_prefix_{};
-  int handshake_tcp_prefix_read_ = 0;
-  // -1 = have not yet applied addon length from the 2-byte VLESS response
-  // header; 0 = no addon bytes left to discard; >0 = bytes of addon still to
-  // read and discard (after prefix is complete).
-  int vless_tcp_addon_remaining_ = -1;
-
-  bool ws_framing_ = false;
-  bool need_strip_vless_response_ = false;
+  std::string expected_ws_accept_;
+  // TCP reads, WebSocket frames and WS continuations can all divide the
+  // VLESS response. After its prefix, only the addon count remains.
+  static constexpr int kVlessVersion = -2;
+  static constexpr int kVlessAddonLength = -1;
+  int vless_response_remaining_ = 0;
   std::vector<uint8_t> pending_plaintext_;
-  std::vector<uint8_t> ws_rx_accumulator_;
+  size_t plaintext_offset_ = 0;
+  bool ws_framing_ = false;
+  uint64_t ws_frame_bytes_left_ = 0;
   bool ws_in_fragment_message_ = false;
-  std::vector<uint8_t> ws_message_fragment_;
-
-  scoped_refptr<IOBuffer> ws_read_buf_;
-  static constexpr int kWsReadChunk = 32 * 1024;
+  bool framed_eof_ = false;
+  static constexpr int kFramedReadChunk = 32 * 1024;
   static constexpr int kHandshakeHeaderReadChunk = 4096;
 #if BUILDFLAG(ENABLE_CHROMIUM_LEAF)
   std::unique_ptr<LeafAnyTlsSession> anytls_session_;
   std::unique_ptr<LeafVlessVisionParser> vision_parser_;
-  std::vector<uint8_t> vision_rx_queue_;
-  scoped_refptr<IOBuffer> vision_pending_user_buf_;
-  int vision_pending_user_len_ = 0;
   std::unique_ptr<chromium_leaf::LeafVmessStreamEngine> vmess_engine_;
-  std::vector<uint8_t> vmess_rx_plain_;
-  scoped_refptr<IOBuffer> vmess_read_buf_;
-  scoped_refptr<DrainableIOBuffer> vmess_pending_write_buf_;
-  int vmess_pending_user_write_len_ = 0;
-  CompletionOnceCallback vmess_pending_write_callback_;
 #endif
-  scoped_refptr<IOBuffer> ws_user_read_buf_;
-  int ws_user_read_len_ = 0;
-  // Pending user Read() callback (WS path or TCP VLESS response strip).
+  int framing_error_ = 0;
+  scoped_refptr<GrowableIOBuffer> framed_read_buf_;
+  size_t framed_read_offset_ = 0;
+  scoped_refptr<IOBuffer> framed_user_buf_;
+  int framed_user_len_ = 0;
   CompletionOnceCallback pending_read_callback_;
 
-  // WS write state: keeps the framed buffer alive during async transport writes.
-  scoped_refptr<DrainableIOBuffer> ws_pending_write_buf_;
-  int ws_pending_write_original_len_ = 0;
-  CompletionOnceCallback ws_pending_write_callback_;
+  scoped_refptr<DrainableIOBuffer> framed_write_buf_;
+  int framed_write_length_ = 0;
+  CompletionOnceCallback framed_write_callback_;
 
   base::WeakPtrFactory<LeafClientSocket> weak_factory_{this};
 };

@@ -43,7 +43,8 @@ void ApplyChromiumLeafBrowserPrefOverrides(
   const net::NetworkTrafficAnnotationTag traffic_annotation =
       config->traffic_annotation();
   net::ProxyConfig pc = config->value();
-  if (pc.proxy_rules().type != net::ProxyConfig::ProxyRules::Type::PROXY_LIST) {
+  auto& rules = pc.proxy_rules();
+  if (rules.type != net::ProxyConfig::ProxyRules::Type::PROXY_LIST) {
     return;
   }
 
@@ -62,17 +63,23 @@ void ApplyChromiumLeafBrowserPrefOverrides(
     parsed.ParseFromString(uri_override, allow_bracketed, allow_quic);
     if (parsed.type == net::ProxyConfig::ProxyRules::Type::PROXY_LIST &&
         !parsed.single_proxies.IsEmpty()) {
-      pc.proxy_rules().single_proxies = parsed.single_proxies;
-      pc.proxy_rules().type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
+      rules.single_proxies = parsed.single_proxies;
     }
   }
 
   const std::string patterns = pref_service->GetString(
       proxy_config::prefs::kChromiumLeafProxyHostPatterns);
   if (!patterns.empty()) {
-    pc.proxy_rules().bypass_rules.ParseFromString(patterns);
+    rules.bypass_rules.ParseFromString(patterns);
     // Only hosts explicitly selected by the user use the fixed proxy.
-    pc.proxy_rules().reverse_bypass = true;
+    rules.reverse_bypass = true;
+  } else if (rules.reverse_bypass && rules.bypass_rules.rules().empty() &&
+             rules.single_proxies.size() == 1 &&
+             rules.single_proxies.First().is_single_proxy() &&
+             rules.single_proxies.First().First().is_leaf_outbound()) {
+    // With split routing disabled, use the direct path without testing the
+    // bypass rules per request. The selected proxy stays in preferences.
+    rules = net::ProxyConfig::ProxyRules();
   }
 
   *config = net::ProxyConfigWithAnnotation(pc, traffic_annotation);

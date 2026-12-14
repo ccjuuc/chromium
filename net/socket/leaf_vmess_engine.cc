@@ -10,6 +10,7 @@
 
 #include <string.h>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <limits>
@@ -19,14 +20,11 @@
 
 #include "base/check.h"
 #include "base/containers/span.h"
-#include "base/logging.h"
-#include "base/notreached.h"
 #include "base/time/time.h"
 #include "crypto/random.h"
 #include "net/base/ip_address.h"
 #include "third_party/boringssl/src/include/openssl/aead.h"
 #include "third_party/boringssl/src/include/openssl/aes.h"
-#include "third_party/boringssl/src/include/openssl/hmac.h"
 #include "third_party/boringssl/src/include/openssl/md5.h"
 #include "third_party/boringssl/src/include/openssl/mem.h"
 #include "third_party/boringssl/src/include/openssl/sha.h"
@@ -531,220 +529,137 @@ bool LeafVmessBuildClientRequest(
   return true;
 }
 
+namespace {
+
+// Compact once per append, only after consuming at least half of the buffer.
+void CompactBuffer(std::vector<uint8_t>& buffer, size_t& offset) {
+  if (offset != 0 && offset >= buffer.size() - offset) {
+    buffer.erase(buffer.begin(), buffer.begin() + offset);
+    offset = 0;
+  }
+}
+
+bool OpenResponseHeaderBlock(base::span<uint8_t> block,
+                             base::span<const uint8_t> key,
+                             base::span<const uint8_t> iv,
+                             base::span<const uint8_t> key_salt,
+                             base::span<const uint8_t> iv_salt,
+                             size_t* plain_length) {
+  std::array<uint8_t, 16> header_key;
+  std::array<uint8_t, 32> header_iv;
+  VmessAeadKdf16(key, {key_salt}, header_key);
+  VmessAeadKdf(iv, {iv_salt}, header_iv);
+
+  bssl::ScopedEVP_AEAD_CTX ctx;
+  return EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_128_gcm(), header_key.data(),
+                           header_key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH,
+                           nullptr) &&
+         EVP_AEAD_CTX_open(ctx.get(), block.data(), plain_length, block.size(),
+                           header_iv.data(), 12, block.data(), block.size(),
+                           nullptr, 0);
+}
+
+}  // namespace
+
+struct LeafVmessStreamEngine::BodyCipher {
+  BodyCipher(VmessSecurityCipher security,
+             base::span<const uint8_t, 16> key,
+             base::span<const uint8_t, 16> iv)
+      : mask(iv) {
+    base::span(nonce).copy_from(iv.first<12>());
+    if (security == VmessSecurityCipher::kAes128Gcm) {
+      initialized =
+          EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_128_gcm(), key.data(),
+                            key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr);
+    } else {
+      std::array<uint8_t, 32> key_material;
+      const auto first_half = base::span(key_material).first<16>();
+      MD5(key.data(), key.size(), first_half.data());
+      MD5(first_half.data(), first_half.size(),
+          base::span(key_material).last<16>().data());
+      initialized = EVP_AEAD_CTX_init(ctx.get(), EVP_aead_chacha20_poly1305(),
+                                      key_material.data(), key_material.size(),
+                                      EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr);
+      OPENSSL_cleanse(key_material.data(), key_material.size());
+    }
+  }
+
+  bool CanProcessNextChunk() const {
+    return initialized && chunk_count <= std::numeric_limits<uint16_t>::max();
+  }
+
+  const std::array<uint8_t, 12>& NextNonce() {
+    CHECK(CanProcessNextChunk());
+    nonce[0] = static_cast<uint8_t>(chunk_count >> 8);
+    nonce[1] = static_cast<uint8_t>(chunk_count);
+    ++chunk_count;
+    return nonce;
+  }
+
+  LeafVmessShakeMask mask;
+  bssl::ScopedEVP_AEAD_CTX ctx;
+
+ private:
+  std::array<uint8_t, 12> nonce;
+  // The wire nonce has a 16-bit counter. The extra state detects exhaustion
+  // before rolling the nonce back to zero with the same key and IV.
+  uint32_t chunk_count = 0;
+  bool initialized = false;
+};
+
 LeafVmessStreamEngine::LeafVmessStreamEngine(VmessSessionMaterial session)
     : session_(session),
-      enc_shake_(new LeafVmessShakeMask(base::span(session_.request_body_iv))),
-      dec_shake_(
-          new LeafVmessShakeMask(base::span(session_.response_body_iv))) {}
+      encoder_(std::make_unique<BodyCipher>(session.security,
+                                            session.request_body_key,
+                                            session.request_body_iv)),
+      decoder_(std::make_unique<BodyCipher>(session.security,
+                                            session.response_body_key,
+                                            session.response_body_iv)) {}
 
-LeafVmessStreamEngine::~LeafVmessStreamEngine() {
-  delete static_cast<LeafVmessShakeMask*>(enc_shake_.get());
-  enc_shake_ = nullptr;
-  delete static_cast<LeafVmessShakeMask*>(dec_shake_.get());
-  dec_shake_ = nullptr;
-}
-
-std::array<uint8_t, 12> LeafVmessStreamEngine::NextEncNonce() {
-  std::array<uint8_t, 12> n{};
-  base::span(n).copy_from(base::span(session_.request_body_iv).first<12>());
-  enc_chunk_nonce_ = enc_chunk_nonce_ + 1;
-  n[0] = static_cast<uint8_t>(enc_chunk_nonce_ >> 8);
-  n[1] = static_cast<uint8_t>(enc_chunk_nonce_ & 0xff);
-  return n;
-}
-
-std::array<uint8_t, 12> LeafVmessStreamEngine::NextDecNonce() {
-  std::array<uint8_t, 12> n{};
-  base::span(n).copy_from(base::span(session_.response_body_iv).first<12>());
-  dec_chunk_nonce_ = dec_chunk_nonce_ + 1;
-  n[0] = static_cast<uint8_t>(dec_chunk_nonce_ >> 8);
-  n[1] = static_cast<uint8_t>(dec_chunk_nonce_ & 0xff);
-  return n;
-}
-
-bool LeafVmessStreamEngine::AeadSealBody(std::vector<uint8_t>* buf) {
-  auto nonce = NextEncNonce();
-  const EVP_AEAD* aead =
-      session_.security == VmessSecurityCipher::kAes128Gcm
-          ? EVP_aead_aes_128_gcm()
-          : EVP_aead_chacha20_poly1305();
-  const size_t key_len = EVP_AEAD_key_length(aead);
-  std::array<uint8_t, 32> key_buf{};
-  if (session_.security == VmessSecurityCipher::kAes128Gcm) {
-    base::span(key_buf).first<16>().copy_from(session_.request_body_key);
-  } else {
-    std::array<uint8_t, 16> half{};
-    MD5(session_.request_body_key.data(), 16, half.data());
-    base::span(key_buf).first<16>().copy_from(half);
-    MD5(half.data(), 16, half.data());
-    base::span(key_buf).subspan<16>().copy_from(half);
-  }
-  EVP_AEAD_CTX ctx;
-  EVP_AEAD_CTX_zero(&ctx);
-  if (!EVP_AEAD_CTX_init(&ctx, aead, key_buf.data(), key_len,
-                         EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
-    return false;
-  }
-  const size_t in_len = buf->size();
-  std::vector<uint8_t> in_copy = *buf;
-  buf->resize(in_len + EVP_AEAD_max_overhead(aead));
-  size_t out_len = 0;
-  const bool ok =
-      EVP_AEAD_CTX_seal(&ctx, buf->data(), &out_len, buf->size(), nonce.data(),
-                        12, in_copy.data(), in_len, nullptr, 0);
-  EVP_AEAD_CTX_cleanup(&ctx);
-  if (!ok) {
-    return false;
-  }
-  buf->resize(out_len);
-  return true;
-}
-
-bool LeafVmessStreamEngine::AeadOpenBody(std::vector<uint8_t>* buf) {
-  if (buf->size() < kTagLen) {
-    return false;
-  }
-  auto nonce = NextDecNonce();
-  const EVP_AEAD* aead =
-      session_.security == VmessSecurityCipher::kAes128Gcm
-          ? EVP_aead_aes_128_gcm()
-          : EVP_aead_chacha20_poly1305();
-  const size_t key_len = EVP_AEAD_key_length(aead);
-  std::array<uint8_t, 32> key_buf{};
-  if (session_.security == VmessSecurityCipher::kAes128Gcm) {
-    base::span(key_buf).first<16>().copy_from(session_.response_body_key);
-  } else {
-    std::array<uint8_t, 16> half{};
-    MD5(session_.response_body_key.data(), 16, half.data());
-    base::span(key_buf).first<16>().copy_from(half);
-    MD5(half.data(), 16, half.data());
-    base::span(key_buf).subspan<16>().copy_from(half);
-  }
-  EVP_AEAD_CTX ctx;
-  EVP_AEAD_CTX_zero(&ctx);
-  if (!EVP_AEAD_CTX_init(&ctx, aead, key_buf.data(), key_len,
-                         EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
-    return false;
-  }
-  size_t out_len = 0;
-  const bool ok = EVP_AEAD_CTX_open(
-      &ctx, buf->data(), &out_len, buf->size() - kTagLen, nonce.data(), 12,
-      buf->data(), buf->size(), nullptr, 0);
-  EVP_AEAD_CTX_cleanup(&ctx);
-  if (!ok) {
-    return false;
-  }
-  buf->resize(out_len);
-  return true;
-}
+LeafVmessStreamEngine::~LeafVmessStreamEngine() = default;
 
 bool LeafVmessStreamEngine::DecryptResponseHeader() {
-  if (resp_hdr_phase_ == 0) {
-    if (rx_queue_.size() < 18) {
+  auto available = base::span(rx_queue_).subspan(rx_offset_);
+  if (!response_header_length_) {
+    constexpr size_t kEncryptedLengthSize = 2 + kTagLen;
+    if (available.size() < kEncryptedLengthSize) {
       return false;
     }
-    std::array<uint8_t, 16> k1{};
-    VmessAeadKdf16(
-        session_.response_body_key,
-        {base::span(kKdfSaltAeadRespHdrLenKey)
-             .first(sizeof(kKdfSaltAeadRespHdrLenKey) - 1)},
-        k1);
-    std::array<uint8_t, 32> iv1{};
-    VmessAeadKdf(
-        session_.response_body_iv,
-        {base::span(kKdfSaltAeadRespHdrLenIv)
-             .first(sizeof(kKdfSaltAeadRespHdrLenIv) - 1)},
-        iv1);
-
-    std::vector<uint8_t> blk(rx_queue_.begin(), rx_queue_.begin() + 18);
-    rx_queue_.erase(rx_queue_.begin(), rx_queue_.begin() + 18);
-
-    EVP_AEAD_CTX ctx;
-    EVP_AEAD_CTX_zero(&ctx);
-    if (!EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_128_gcm(), k1.data(), 16,
-                           EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
+    const auto length_block = available.first<kEncryptedLengthSize>();
+    size_t length_size = 0;
+    if (!OpenResponseHeaderBlock(
+            length_block, session_.response_body_key, session_.response_body_iv,
+            base::span_from_cstring(kKdfSaltAeadRespHdrLenKey),
+            base::span_from_cstring(kKdfSaltAeadRespHdrLenIv), &length_size) ||
+        length_size != 2) {
       read_failed_ = true;
       return false;
     }
-    size_t out_len = 0;
-    if (!EVP_AEAD_CTX_open(&ctx, blk.data(), &out_len, blk.size(), iv1.data(),
-                           12, blk.data(), blk.size(), nullptr, 0)) {
-      EVP_AEAD_CTX_cleanup(&ctx);
-      read_failed_ = true;
-      resp_hdr_phase_ = 0;
-      LOG(ERROR) << "[LEAF_PROXY_DEBUG] VMess DecryptResponseHeader phase0 "
-                    "AEAD open failed (rx_queue="
-                 << rx_queue_.size() << ")";
-      return false;
-    }
-    EVP_AEAD_CTX_cleanup(&ctx);
-    blk.resize(out_len);
-    if (blk.size() < 2) {
-      read_failed_ = true;
-      return false;
-    }
-    resp_inner_len_ = (static_cast<size_t>(blk[0]) << 8) | blk[1];
-    resp_hdr_phase_ = 1;
+    response_header_length_ =
+        (static_cast<size_t>(length_block[0]) << 8) | length_block[1];
+    rx_offset_ += kEncryptedLengthSize;
+    available = available.subspan<kEncryptedLengthSize>();
   }
 
-  if (resp_hdr_phase_ == 1) {
-    const size_t need = resp_inner_len_ + 16;
-    if (rx_queue_.size() < need) {
-      return false;
-    }
-    std::array<uint8_t, 16> k2{};
-    VmessAeadKdf16(
-        session_.response_body_key,
-        {base::span(kKdfSaltAeadRespHdrPayloadKey)
-             .first(sizeof(kKdfSaltAeadRespHdrPayloadKey) - 1)},
-        k2);
-    std::array<uint8_t, 32> iv2{};
-    VmessAeadKdf(
-        session_.response_body_iv,
-        {base::span(kKdfSaltAeadRespHdrPayloadIv)
-             .first(sizeof(kKdfSaltAeadRespHdrPayloadIv) - 1)},
-        iv2);
-
-    std::vector<uint8_t> blk(rx_queue_.begin(), rx_queue_.begin() + need);
-    rx_queue_.erase(rx_queue_.begin(), rx_queue_.begin() + need);
-
-    EVP_AEAD_CTX ctx2;
-    EVP_AEAD_CTX_zero(&ctx2);
-    if (!EVP_AEAD_CTX_init(&ctx2, EVP_aead_aes_128_gcm(), k2.data(), 16,
-                           EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
-      read_failed_ = true;
-      resp_hdr_phase_ = 0;
-      return false;
-    }
-    size_t out_len = 0;
-    if (!EVP_AEAD_CTX_open(&ctx2, blk.data(), &out_len, blk.size(), iv2.data(),
-                           12, blk.data(), blk.size(), nullptr, 0)) {
-      EVP_AEAD_CTX_cleanup(&ctx2);
-      read_failed_ = true;
-      resp_hdr_phase_ = 0;
-      LOG(ERROR) << "[LEAF_PROXY_DEBUG] VMess DecryptResponseHeader phase1 "
-                    "AEAD open failed inner_len="
-                 << resp_inner_len_;
-      return false;
-    }
-    EVP_AEAD_CTX_cleanup(&ctx2);
-    blk.resize(out_len);
-    if (blk.empty() || blk[0] != session_.response_header) {
-      read_failed_ = true;
-      resp_hdr_phase_ = 0;
-      LOG(ERROR) << "[LEAF_PROXY_DEBUG] VMess DecryptResponseHeader bad magic "
-                 << "expect=" << static_cast<int>(session_.response_header)
-                 << " got="
-                 << (blk.empty() ? -1 : static_cast<int>(blk[0]));
-      return false;
-    }
-    resp_hdr_phase_ = 0;
-    resp_inner_len_ = 0;
-    response_header_done_ = true;
-    read_state_ = ReadState::kChunkLength;
-    return true;
+  const size_t header_size = *response_header_length_ + kTagLen;
+  if (available.size() < header_size) {
+    return false;
   }
-  return false;
+  const auto header_block = available.first(header_size);
+  size_t plain_length = 0;
+  if (!OpenResponseHeaderBlock(
+          header_block, session_.response_body_key, session_.response_body_iv,
+          base::span_from_cstring(kKdfSaltAeadRespHdrPayloadKey),
+          base::span_from_cstring(kKdfSaltAeadRespHdrPayloadIv),
+          &plain_length) ||
+      plain_length == 0 || header_block[0] != session_.response_header) {
+    read_failed_ = true;
+    return false;
+  }
+
+  rx_offset_ += header_size;
+  response_header_done_ = true;
+  return true;
 }
 
 bool LeafVmessStreamEngine::FeedCipherText(base::span<const uint8_t> data,
@@ -752,123 +667,102 @@ bool LeafVmessStreamEngine::FeedCipherText(base::span<const uint8_t> data,
   if (read_failed_) {
     return false;
   }
+  CompactBuffer(rx_queue_, rx_offset_);
   rx_queue_.insert(rx_queue_.end(), data.begin(), data.end());
+  if (!response_header_done_ && !DecryptResponseHeader()) {
+    return !read_failed_;
+  }
+
   while (true) {
-    switch (read_state_) {
-      case ReadState::kResponseHeader:
-        if (!DecryptResponseHeader()) {
-          return !read_failed_;
-        }
-        break;
-      case ReadState::kChunkLength: {
-        if (rx_queue_.size() < 2) {
-          return true;
-        }
-        std::array<uint8_t, 2> w = {rx_queue_[0], rx_queue_[1]};
-        rx_queue_.erase(rx_queue_.begin(), rx_queue_.begin() + 2);
-        // Match crypto.AuthenticationReader.readSize (Xray): NextPaddingLen, then
-        // DecodeLength; order must match the writer's SHAKE consumption sequence.
-        chunk_padding_ = static_cast<LeafVmessShakeMask*>(dec_shake_.get())
-                               ->NextPaddingLen() %
-                           64;
-        chunk_length_pending_ =
-            static_cast<LeafVmessShakeMask*>(dec_shake_.get())
-                ->DecodeLength(w);
-        chunk_got_ = 0;
-        chunk_buf_.clear();
-        read_state_ = ReadState::kChunkData;
-        break;
+    auto available = base::span(rx_queue_).subspan(rx_offset_);
+    if (!chunk_length_) {
+      if (available.empty()) {
+        return true;
       }
-      case ReadState::kChunkData: {
-        const size_t need = chunk_length_pending_;
-        const size_t avail = rx_queue_.size();
-        const size_t take = std::min(need - chunk_got_, avail);
-        chunk_buf_.insert(chunk_buf_.end(), rx_queue_.begin(),
-                          rx_queue_.begin() + take);
-        rx_queue_.erase(rx_queue_.begin(), rx_queue_.begin() + take);
-        chunk_got_ += take;
-        if (chunk_got_ < need) {
-          return true;
-        }
-        if (chunk_buf_.size() < chunk_padding_) {
-          read_failed_ = true;
-          return false;
-        }
-        chunk_buf_.resize(chunk_buf_.size() - chunk_padding_);
-        if (!AeadOpenBody(&chunk_buf_)) {
-          read_failed_ = true;
-          LOG(ERROR) << "[LEAF_PROXY_DEBUG] VMess AeadOpenBody failed "
-                     << "chunk_ct_len=" << chunk_buf_.size()
-                     << " chunk_wire_len=" << chunk_length_pending_
-                     << " padding=" << chunk_padding_;
-          return false;
-        }
-        plain_drain_.insert(plain_drain_.end(), chunk_buf_.begin(),
-                             chunk_buf_.end());
-        chunk_buf_.clear();
-        read_state_ = ReadState::kDrainPlain;
-        break;
+      if (!decoder_->CanProcessNextChunk()) {
+        read_failed_ = true;
+        return false;
       }
-      case ReadState::kDrainPlain:
-        if (!plain_drain_.empty()) {
-          out_plain->insert(out_plain->end(), plain_drain_.begin(),
-                            plain_drain_.end());
-          plain_drain_.clear();
-        }
-        read_state_ = ReadState::kChunkLength;
-        break;
-      default:
-        NOTREACHED();
+      if (available.size() < 2) {
+        return true;
+      }
+      // The peer consumes the SHAKE stream in this order for every chunk.
+      chunk_padding_ = decoder_->mask.NextPaddingLen();
+      chunk_length_ = decoder_->mask.DecodeLength(available.first<2>());
+      if (*chunk_length_ < kTagLen + chunk_padding_) {
+        read_failed_ = true;
+        return false;
+      }
+      rx_offset_ += 2;
+      available = available.subspan<2>();
     }
+
+    if (available.size() < *chunk_length_) {
+      return true;
+    }
+    const auto cipher = available.first(*chunk_length_ - chunk_padding_);
+    const auto& nonce = decoder_->NextNonce();
+    size_t plain_length = 0;
+    if (!EVP_AEAD_CTX_open(decoder_->ctx.get(), cipher.data(), &plain_length,
+                           cipher.size() - kTagLen, nonce.data(), nonce.size(),
+                           cipher.data(), cipher.size(), nullptr, 0)) {
+      read_failed_ = true;
+      return false;
+    }
+    const auto plain = cipher.first(plain_length);
+    out_plain->insert(out_plain->end(), plain.begin(), plain.end());
+    rx_offset_ += *chunk_length_;
+    chunk_length_.reset();
   }
 }
 
 void LeafVmessStreamEngine::QueuePlainText(base::span<const uint8_t> data) {
-  tx_plain_.insert(tx_plain_.end(), data.begin(), data.end());
+  if (!write_failed_) {
+    CompactBuffer(tx_plain_, tx_offset_);
+    tx_plain_.insert(tx_plain_.end(), data.begin(), data.end());
+  }
 }
 
-bool LeafVmessStreamEngine::SealPayloadChunkWithPadding(
-    base::span<const uint8_t> plain,
-    uint16_t padding_size,
-    std::vector<uint8_t>* frame) {
-  frame->clear();
-  const size_t max_payload = kMaxPayload - kTagLen - padding_size;
-  if (plain.size() > max_payload) {
-    return false;
-  }
-  const size_t payload_wire_len = plain.size() + kTagLen + padding_size;
-  std::array<uint8_t, 2> len_wire{};
-  static_cast<LeafVmessShakeMask*>(enc_shake_.get())
-      ->EncodeLength(static_cast<uint16_t>(payload_wire_len), len_wire);
-  frame->push_back(len_wire[0]);
-  frame->push_back(len_wire[1]);
-  std::vector<uint8_t> piece(plain.begin(), plain.end());
-  if (!AeadSealBody(&piece)) {
-    return false;
-  }
-  frame->insert(frame->end(), piece.begin(), piece.end());
-  if (padding_size) {
-    std::vector<uint8_t> pad(padding_size);
-    crypto::RandBytes(pad);
-    frame->insert(frame->end(), pad.begin(), pad.end());
-  }
-  return true;
-}
-
-bool LeafVmessStreamEngine::ProduceCipherText(std::vector<uint8_t>* out_cipher) {
+bool LeafVmessStreamEngine::ProduceCipherText(
+    std::vector<uint8_t>* out_cipher) {
   out_cipher->clear();
-  if (tx_plain_.empty()) {
+  if (write_failed_) {
+    return false;
+  }
+  if (tx_offset_ == tx_plain_.size()) {
     return true;
   }
-  const uint16_t padding_size =
-      static_cast<LeafVmessShakeMask*>(enc_shake_.get())->NextPaddingLen() % 64;
-  const size_t max_payload = kMaxPayload - kTagLen - padding_size;
-  const size_t take = std::min(tx_plain_.size(), max_payload);
-  if (!SealPayloadChunkWithPadding(base::span(tx_plain_).first(take),
-                                   padding_size, out_cipher)) {
+  if (!encoder_->CanProcessNextChunk()) {
+    write_failed_ = true;
     return false;
   }
-  tx_plain_.erase(tx_plain_.begin(), tx_plain_.begin() + take);
+
+  const size_t padding_size = encoder_->mask.NextPaddingLen();
+  const size_t max_plain_size = kMaxPayload - kTagLen - padding_size;
+  const size_t take = std::min(tx_plain_.size() - tx_offset_, max_plain_size);
+  const auto plain = base::span(tx_plain_).subspan(tx_offset_, take);
+  const size_t cipher_length = take + kTagLen;
+  const size_t payload_length = cipher_length + padding_size;
+  out_cipher->resize(2 + payload_length);
+  const auto frame = base::span(*out_cipher);
+  encoder_->mask.EncodeLength(static_cast<uint16_t>(payload_length),
+                              frame.first<2>());
+  const auto cipher = frame.subspan(2u, cipher_length);
+  const auto& nonce = encoder_->NextNonce();
+  size_t sealed_length = 0;
+  if (!EVP_AEAD_CTX_seal(encoder_->ctx.get(), cipher.data(), &sealed_length,
+                         cipher.size(), nonce.data(), nonce.size(),
+                         plain.data(), plain.size(), nullptr, 0) ||
+      sealed_length != cipher_length) {
+    out_cipher->clear();
+    write_failed_ = true;
+    return false;
+  }
+  if (padding_size != 0) {
+    crypto::RandBytes(frame.last(padding_size));
+  }
+
+  tx_offset_ += take;
   return true;
 }
 

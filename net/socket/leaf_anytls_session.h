@@ -22,10 +22,9 @@
 
 namespace net {
 
-class DrainableIOBuffer;
+class GrowableIOBuffer;
 class HostPortPair;
 class IOBuffer;
-class IOBufferWithSize;
 class StreamSocket;
 
 // One AnyTLS v2 logical TCP stream over an already connected TLS socket. The
@@ -50,22 +49,27 @@ class NET_EXPORT_PRIVATE LeafAnyTlsSession {
   bool IsIdle() const;
 
  private:
+  class WriteBuffer;
   using PaddingRange = std::pair<int, int>;
   struct PendingWrite {
-    scoped_refptr<DrainableIOBuffer> buffer;
+    scoped_refptr<WriteBuffer> buffer;
     NetworkTrafficAnnotationTag annotation;
   };
 
   void QueueWrite(std::vector<uint8_t> bytes,
                   NetworkTrafficAnnotationTag annotation);
   void QueuePaddedWrite(std::vector<uint8_t> bytes,
-                        NetworkTrafficAnnotationTag annotation);
+                        NetworkTrafficAnnotationTag annotation,
+                        base::span<const PaddingRange> pattern);
+  base::span<const PaddingRange> TakePaddingPattern();
   void ApplyPaddingScheme(std::string_view scheme);
   int DrainWrites();
   int PumpConnect();
   int PumpRead();
   void OnWriteComplete(int result);
   void OnReadComplete(int result);
+  base::span<const uint8_t> UnreadData() const;
+  void PrepareReadBuffer();
   int ConsumeFrames();
   int HandleFrame(uint8_t command, uint32_t stream, base::span<const uint8_t>);
   int Fail(int error);
@@ -75,6 +79,7 @@ class NET_EXPORT_PRIVATE LeafAnyTlsSession {
   const raw_ref<StreamSocket> transport_;
   const NetworkTrafficAnnotationTag traffic_annotation_;
   std::deque<PendingWrite> writes_;
+  scoped_refptr<WriteBuffer> write_frame_;
   bool writing_ = false;
   bool reading_ = false;
   bool heart_response_pending_ = false;
@@ -85,10 +90,10 @@ class NET_EXPORT_PRIVATE LeafAnyTlsSession {
   unsigned int packet_ = 1;
   unsigned int padding_stop_ = 0;
   std::map<unsigned int, std::vector<PaddingRange>> padding_;
-  std::vector<uint8_t> incoming_;
-  std::vector<uint8_t> plaintext_;
-  size_t plaintext_offset_ = 0;
-  scoped_refptr<IOBufferWithSize> wire_read_;
+  scoped_refptr<GrowableIOBuffer> wire_read_;
+  size_t read_offset_ = 0;
+  size_t read_end_ = 0;
+  size_t payload_remaining_ = 0;
   scoped_refptr<IOBuffer> user_read_;
   int user_read_length_ = 0;
   int user_write_length_ = 0;
